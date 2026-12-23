@@ -26,6 +26,9 @@ def _clean(payload: object) -> dict:
     accent = payload.get("accent")
     if isinstance(accent, str) and _ACCENT.fullmatch(accent):
         prefs["accent"] = accent.lower()
+    group_by = payload.get("group_by")
+    if group_by in ("package", "root"):
+        prefs["group_by"] = group_by
     return prefs
 
 

@@ -5,8 +5,10 @@ from __future__ import annotations
 import html
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date
 
+from supply_scan import decisions as decide
 from supply_scan.inventory import Package
 from supply_scan.match import Finding
 
@@ -25,6 +27,8 @@ class Snapshot:
     commit: str | None
     branch: str | None
     packages: list[Package]
+    decisions: list[dict] = field(default_factory=list)
+    decisions_source: str | None = None
 
 
 def _relation(package: Package) -> str:
@@ -96,6 +100,15 @@ def render_text(snapshot: Snapshot) -> str:
     vulnerable.sort(key=lambda package: (package.dev, package.name, package.version or ""))
     for package in vulnerable:
         lines.append(_package_line(package))
+        if package.direct and package.via:
+            lines.append(f"  also pulled in by {', '.join(package.via)}")
+        elif package.path:
+            chain = " > ".join(package.path + [package.name])
+            others = len(package.via or ()) - 1
+            also = ""
+            if others > 0:
+                also = f" (and {others} other direct {'dependency' if others == 1 else 'dependencies'})"
+            lines.append(f"  via {chain}{also}")
         for finding in sorted(package.vulns, key=_finding_key):
             if finding.kind == "malware":
                 lines.append(f"  {finding.osv_id}  malware  {finding.severity}")
@@ -107,6 +120,9 @@ def render_text(snapshot: Snapshot) -> str:
                 lines.append(f"  {finding.osv_id}{cve}{also}  {finding.severity}")
             if finding.summary:
                 lines.append(f"  {finding.summary}")
+            found = decide.match(package, finding, snapshot.decisions)
+            if found:
+                lines.append(f"  decision: {decide.describe(found)}")
             if finding.fixed_in:
                 lines.append(f"  fixed in {finding.fixed_in}")
             elif finding.precise:
@@ -130,7 +146,24 @@ def render_text(snapshot: Snapshot) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _package_dict(package: Package) -> dict:
+def _finding_dict(package: Package, finding: Finding, decisions: list[dict]) -> dict:
+    row = {
+        "id": finding.osv_id,
+        "cve": finding.cve,
+        "severity": finding.severity,
+        "summary": finding.summary,
+        "fixed_in": finding.fixed_in,
+        "kind": finding.kind,
+    }
+    if finding.related_ids:
+        row["related_ids"] = list(finding.related_ids)
+    found = decide.match(package, finding, decisions)
+    if found:
+        row["decision"] = found
+    return row
+
+
+def _package_dict(package: Package, decisions: list[dict] | None = None) -> dict:
     return {
         "ecosystem": package.ecosystem,
         "name": package.name,
@@ -141,19 +174,16 @@ def _package_dict(package: Package) -> dict:
         "unchecked_reason": package.unchecked_reason,
         "recommend": package.recommend,
         "alias": package.alias,
-        "vulns": [
-            {
-                "id": finding.osv_id,
-                "cve": finding.cve,
-                "severity": finding.severity,
-                "summary": finding.summary,
-                "fixed_in": finding.fixed_in,
-                "kind": finding.kind,
-                **({"related_ids": list(finding.related_ids)} if finding.related_ids else {}),
-            }
-            for finding in package.vulns
-        ],
+        **({"via": list(package.via)} if package.via is not None else {}),
+        **({"path": list(package.path)} if package.path else {}),
+        "vulns": [_finding_dict(package, finding, decisions or []) for finding in package.vulns],
     }
+
+
+def _names(value) -> list[str] | None:
+    if not isinstance(value, list):
+        return None
+    return [str(item) for item in value if isinstance(item, str) and item]
 
 
 def snapshot_from_report(report: dict) -> Snapshot:
@@ -170,6 +200,8 @@ def snapshot_from_report(report: dict) -> Snapshot:
             row.get("unchecked_reason"),
             recommend=row.get("recommend"),
             alias=row.get("alias"),
+            via=_names(row.get("via")),
+            path=_names(row.get("path")) or None,
         )
         for item in row.get("vulns") or []:
             package.vulns.append(Finding(
@@ -183,15 +215,26 @@ def snapshot_from_report(report: dict) -> Snapshot:
                 tuple(item.get("related_ids") or ()),
             ))
         packages.append(package)
+    kept: list[dict] = []
+    for item in report.get("decisions") or []:
+        try:
+            kept.append(decide.clean_entry(item))
+        except decide.DecisionsError:
+            continue
+    source = report.get("decisions_source")
     return Snapshot(
         target=str(report.get("target") or ""),
         commit=report.get("commit"),
         branch=report.get("branch"),
         packages=packages,
+        decisions=kept,
+        decisions_source=source if isinstance(source, str) else None,
     )
 
 
-def render_json(snapshot: Snapshot) -> str:
+def render_json(snapshot: Snapshot, strict: bool = False, fail_on: str | None = None) -> str:
+    from supply_scan.triage import triage
+
     vulnerable = sum(1 for package in snapshot.packages if package.vulns)
     unchecked = sum(1 for package in snapshot.packages if package.unchecked_reason)
     payload = {
@@ -204,8 +247,16 @@ def render_json(snapshot: Snapshot) -> str:
             "unchecked": unchecked,
         },
         "unrecognised_names": unrecognised_names(snapshot.packages),
-        "packages": [_package_dict(package) for package in snapshot.packages],
+        "packages": [_package_dict(package, snapshot.decisions) for package in snapshot.packages],
     }
+    if snapshot.decisions or snapshot.decisions_source:
+        payload["decisions_source"] = snapshot.decisions_source
+        payload["decisions"] = list(snapshot.decisions)
+    payload["triage"] = triage(
+        snapshot.packages,
+        snapshot.decisions,
+        keep=lambda package, finding: finding_fails(package, finding, strict, fail_on),
+    )
     return json.dumps(payload, indent=2) + "\n"
 
 
@@ -237,18 +288,28 @@ def fail_threshold(strict: bool, fail_on: str | None = None) -> str:
     return fail_on or ("medium" if strict else "high")
 
 
-def finding_fails(package: Package, finding: Finding, strict: bool, fail_on: str | None = None) -> bool:
+def finding_fails(
+    package: Package,
+    finding: Finding,
+    strict: bool,
+    fail_on: str | None = None,
+    decisions: list[dict] | None = None,
+    today: date | None = None,
+) -> bool:
     """True when this finding breaks the rule.
 
-    Malware always fails. Otherwise a finding fails when its severity is at or above
-    the threshold: fail_on if given, else "medium" under strict and "high" without.
-    Dev-only packages are skipped unless strict. Unchecked packages never fail here.
-    "none" turns the severity rule off (malware still fails).
+    Malware always fails. An unexpired accept in decisions does not fail. Otherwise a
+    finding fails when its severity is at or above the threshold: fail_on if given,
+    else "medium" under strict and "high" without. Dev-only packages are skipped
+    unless strict. Unchecked packages never fail here. "none" turns the severity
+    rule off (malware still fails).
     """
     if package.unchecked_reason:
         return False
     if finding.kind == "malware":
         return True
+    if decisions and decide.accepted(decide.match(package, finding, decisions, today)):
+        return False
     if package.dev and not strict:
         return False
     level = fail_threshold(strict, fail_on)
@@ -257,10 +318,15 @@ def finding_fails(package: Package, finding: Finding, strict: bool, fail_on: str
     return finding.severity in FAIL_LEVELS[: FAIL_LEVELS.index(level) + 1]
 
 
-def exit_code(packages: list[Package], strict: bool, fail_on: str | None = None) -> int:
+def exit_code(
+    packages: list[Package],
+    strict: bool,
+    fail_on: str | None = None,
+    decisions: list[dict] | None = None,
+) -> int:
     """1 when any finding breaks the rule in finding_fails, else 0."""
     for package in packages:
         for finding in package.vulns:
-            if finding_fails(package, finding, strict, fail_on):
+            if finding_fails(package, finding, strict, fail_on, decisions):
                 return 1
     return 0

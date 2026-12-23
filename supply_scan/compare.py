@@ -87,6 +87,11 @@ def _fold(rows: list[dict]) -> dict:
                 seen.setdefault(key, finding)
     manifest = base.get("manifest")
     reason = base.get("unchecked_reason")
+    via = None
+    for row in rows:
+        names = row.get("via")
+        if isinstance(names, list):
+            via = sorted(set(via or ()) | {item for item in names if isinstance(item, str) and item})
     return {
         "ecosystem": base["ecosystem"],
         "name": base["name"],
@@ -97,6 +102,7 @@ def _fold(rows: list[dict]) -> dict:
         "unchecked_reason": reason if isinstance(reason, str) else None,
         "recommend": _recommend(base),
         "alias": _alias(base),
+        "via": via,
         "vulns": list(seen.values()),
     }
 
@@ -136,6 +142,7 @@ def _public(row: dict) -> dict:
         "unchecked_reason": row["unchecked_reason"],
         "recommend": row["recommend"],
         "alias": row["alias"],
+        **({"via": row["via"]} if row.get("via") is not None else {}),
         "vulns": sorted(row["vulns"], key=_finding_key),
     }
 

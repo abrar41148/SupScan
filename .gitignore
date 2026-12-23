@@ -4,6 +4,7 @@ __pycache__/
 node_modules/
 supply-scan-report.json
 supply-scan-report.html
+supply-scan-report.md
 deliverables/
 notes/
 others/osv-scanner/

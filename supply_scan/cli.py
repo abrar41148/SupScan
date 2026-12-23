@@ -13,6 +13,7 @@ from supply_scan.acquire import AcquireError
 from supply_scan.match import MatchError
 from supply_scan.ansi import colorize, use_color, verdict
 from supply_scan.banner import show as show_banner
+from supply_scan.decisions import DecisionsError
 from supply_scan.markdown import render_markdown
 from supply_scan.progress import Progress
 from supply_scan.report import FAIL_LEVELS, exit_code, render_html, render_json, render_text
@@ -90,8 +91,9 @@ def _run_single(args, specs: list[TargetSpec]) -> int:
                 git_token=args.git_token,
                 use_cache=not args.no_cache,
                 on_progress=progress.update if progress else None,
+                decisions_file=args.decisions,
             )
-    except (AcquireError, MatchError) as exc:
+    except (AcquireError, MatchError, DecisionsError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
 
@@ -99,7 +101,7 @@ def _run_single(args, specs: list[TargetSpec]) -> int:
         print(f"cloned {snapshot.target}", file=sys.stderr)
     text = render_text(snapshot)
     json_path = _json_path(args.json, 0, 1)
-    Path(json_path).write_text(render_json(snapshot), encoding="utf-8")
+    Path(json_path).write_text(render_json(snapshot, args.strict, args.fail_on), encoding="utf-8")
     if args.html:
         Path(args.html).write_text(render_html(snapshot), encoding="utf-8")
     if args.markdown:
@@ -113,7 +115,7 @@ def _run_single(args, specs: list[TargetSpec]) -> int:
         print(f"wrote {args.html}", file=sys.stderr)
     if args.markdown:
         print(f"wrote {args.markdown}", file=sys.stderr)
-    status = exit_code(packages, args.strict, args.fail_on)
+    status = exit_code(packages, args.strict, args.fail_on, snapshot.decisions)
     _say_verdict(status)
     return status
 
@@ -134,6 +136,7 @@ def _run_multi(args, specs: list[TargetSpec]) -> int:
                 fail_on=args.fail_on,
                 use_cache=not args.no_cache,
                 on_progress=progress.update if progress else None,
+                decisions_file=args.decisions,
             )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
@@ -188,6 +191,13 @@ def main(argv: list[str] | None = None) -> int:
         "--fail-on",
         choices=FAIL_LEVELS,
         help="Lowest severity that fails the run (default: high, or medium with --strict; none = malware only)",
+    )
+    parser.add_argument(
+        "--decisions",
+        metavar="FILE",
+        type=Path,
+        help="Decisions file to use instead of supply-scan-decisions.json at the target root; "
+        "an unexpired accept stops that finding from failing",
     )
     parser.add_argument("--json", default="supply-scan-report.json", help="JSON report path")
     parser.add_argument(

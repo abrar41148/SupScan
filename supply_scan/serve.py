@@ -21,10 +21,22 @@ from supply_scan.acquire import (
 )
 from supply_scan.compare import compare_reports
 from supply_scan.markdown import render_markdown
-from supply_scan.report import exit_code, snapshot_from_report
+from supply_scan.report import exit_code, finding_fails, snapshot_from_report
+from supply_scan.triage import CHANGE_KINDS, OUTCOMES, TREE, conflicts, triage
 from supply_scan.inventory import is_scan_manifest_relpath
 from supply_scan.locate import find_folder
-from supply_scan.ignore import read_ignores, set_ignored
+from supply_scan.decisions import (
+    DECISIONS_FILE,
+    KINDS,
+    DecisionsError,
+    clean_entry,
+    entry_key,
+    merge_decisions,
+    read_local,
+    render_decisions,
+    save_to_folder,
+    set_local,
+)
 from supply_scan.match import MatchError
 from supply_scan.prefs import read_prefs, update_prefs
 from supply_scan.run import MAX_BATCH_TARGETS, TargetSpec, run_batch, run_scan, run_tree
@@ -53,18 +65,88 @@ _MAX_FOLDER_BYTES = 48_000_000
 _COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 
-def ignore_response(method: str, payload: dict | None = None) -> tuple[int, dict]:
+def decisions_response(method: str, payload: dict | None = None) -> tuple[int, dict]:
+    """The page's local draft of decisions. decision null removes one."""
     if method == "GET":
-        return 200, {"ignores": read_ignores()}
+        return 200, {"decisions": read_local()}
     if not isinstance(payload, dict):
-        return 400, {"error": "The ignore request was not JSON."}
-    ignored = payload.get("ignored")
-    if not isinstance(ignored, bool):
-        return 400, {"error": "Say whether the finding is ignored."}
-    updated = set_ignored(payload, ignored)
+        return 400, {"error": "The decision request was not JSON."}
+    kind = payload.get("decision")
+    if kind is not None and kind not in KINDS:
+        return 400, {"error": f"A decision is one of {', '.join(KINDS)}."}
+    try:
+        clean_entry({**payload, "decision": kind or "accept"})
+    except DecisionsError as exc:
+        return 400, {"error": str(exc).removeprefix("decision: ").capitalize()}
+    updated = set_local(payload)
     if updated is None:
-        return 400, {"error": "An ignore needs an ecosystem, name, and advisory id."}
-    return 200, {"ignores": updated}
+        return 400, {"error": "A decision needs an ecosystem, name, and advisory id."}
+    return 200, {"decisions": updated}
+
+
+def _local_folder(target: object) -> Path | None:
+    """A scan target this server may write a decisions file into: a folder that exists here."""
+    if not isinstance(target, str) or not target.strip() or is_git_url(target.strip()):
+        return None
+    folder = Path(target.strip())
+    return folder if folder.is_dir() else None
+
+
+def decisions_save_response(payload: dict | None) -> tuple[int, dict]:
+    """Write one line's decision into the scanned folder's file, merged with what is on disk now."""
+    if not isinstance(payload, dict):
+        return 400, {"error": "The decision request was not JSON."}
+    folder = _local_folder(payload.get("folder"))
+    if folder is None:
+        return 400, {"error": "Only a local folder can be written to. Use Export decisions instead."}
+    entry = {key: value for key, value in payload.items() if key != "folder"}
+    try:
+        updated = save_to_folder(folder, entry)
+    except DecisionsError as exc:
+        return 400, {"error": str(exc).removeprefix("decision: ").capitalize()}
+    return 200, {"decisions": updated, "saved_to": str(folder / DECISIONS_FILE)}
+
+
+def triage_response(payload: dict | None) -> tuple[int, dict]:
+    """Lines, statuses and exit code for a report, with its decisions replaced by the ones sent.
+
+    Drafts (the page's local copy) are shown but never change the exit code.
+    """
+    report = payload.get("report") if isinstance(payload, dict) else None
+    if not isinstance(report, dict) or not isinstance(report.get("packages"), list):
+        return 400, {"error": "That is not a supply-scan report."}
+    snapshot = snapshot_from_report(report)
+    strict = bool(payload.get("strict"))
+    repo = snapshot.decisions
+    if isinstance(payload.get("decisions"), list):
+        try:
+            repo = merge_decisions([clean_entry(item) for item in payload["decisions"]], [])
+        except DecisionsError as exc:
+            return 400, {"error": str(exc)}
+    drafts = [] if _local_folder(report.get("target")) else read_local()
+    shown = merge_decisions(repo, drafts)
+    draft_keys = {entry_key(entry) for entry in drafts}
+    rows = triage(
+        snapshot.packages, shown, keep=lambda package, finding: finding_fails(package, finding, strict),
+    )
+    for row in rows:
+        if row.get("decision") and entry_key(row["decision"]) in draft_keys:
+            row["decision"]["draft"] = True
+    return 200, {
+        "triage": rows,
+        "decisions": repo,
+        "exit_code": exit_code(snapshot.packages, strict, decisions=repo),
+        "conflicts": conflicts(rows),
+        "writable": _local_folder(report.get("target")) is not None,
+    }
+
+
+def decisions_export_response(payload: dict | None) -> tuple[int, dict]:
+    """A supply-scan-decisions.json for the repo: the report's repo decisions plus the local draft."""
+    report = payload.get("report") if isinstance(payload, dict) else None
+    repo = snapshot_from_report(report).decisions if isinstance(report, dict) else []
+    merged = merge_decisions(repo, read_local())
+    return 200, {"filename": DECISIONS_FILE, "text": render_decisions(merged), "count": len(merged)}
 
 
 def compare_response(payload: dict | None) -> tuple[int, dict]:
@@ -87,7 +169,7 @@ def markdown_response(payload: dict | None) -> tuple[int, dict]:
     if recorded in (0, 1):
         # a report keeps its own exit code, so pick the rule that reproduces it
         for candidate in (False, True):
-            if exit_code(snapshot.packages, candidate) == recorded:
+            if exit_code(snapshot.packages, candidate, decisions=snapshot.decisions) == recorded:
                 strict = candidate
                 break
     return 200, {"markdown": render_markdown(snapshot, strict=strict)}
@@ -181,6 +263,8 @@ def _manifest_path(value: object) -> Path | None:
     parts = [part for part in text.split("/") if part]
     if not parts or any(part in (".", "..") for part in parts):
         return None
+    if parts == [DECISIONS_FILE]:
+        return Path(DECISIONS_FILE)
     if not is_scan_manifest_relpath("/".join(parts)):
         return None
     return Path(*parts)
@@ -253,7 +337,7 @@ def _picked_folder(payload: dict, on_progress=None) -> tuple[int, dict]:
                 use_cache=True,
                 on_progress=on_progress,
             )
-        except (AcquireError, MatchError) as exc:
+        except (AcquireError, MatchError, DecisionsError) as exc:
             return 400, {"error": str(exc)}
     finally:
         delete_tree(root)
@@ -347,15 +431,18 @@ def scan_response(payload: dict, on_progress=None) -> tuple[int, dict]:
         if body["error"] != raw.strip():
             body["error_detail"] = raw
         return 400, body
-    except MatchError as exc:
+    except (MatchError, DecisionsError) as exc:
         return 400, {"error": str(exc)}
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
-        if path == "/ignores":
-            status, payload = ignore_response("GET")
+        if path == "/triage/tree":
+            self._send(200, {"tree": TREE, "outcomes": OUTCOMES, "change_kinds": CHANGE_KINDS})
+            return
+        if path == "/decisions":
+            status, payload = decisions_response("GET")
             self._send(status, payload)
             return
         if path == "/prefs":
@@ -396,17 +483,25 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = self.path.split("?", 1)[0]
         if path not in (
-            "/scan", "/scan/batch", "/ignores", "/compare", "/branches", "/locate-folder",
-            "/scans/delete", "/scans/pin", "/prefs", "/report/markdown",
+            "/scan", "/scan/batch", "/decisions", "/decisions/export", "/decisions/save", "/triage",
+            "/compare", "/branches",
+            "/locate-folder", "/scans/delete", "/scans/pin", "/prefs", "/report/markdown",
         ):
             self.send_error(404)
             return
-        payload, error = self._read_json(MAX_SCAN_BODY if path in ("/scan", "/scan/batch", "/report/markdown") else MAX_BODY)
+        large = ("/scan", "/scan/batch", "/report/markdown", "/decisions/export", "/triage")
+        payload, error = self._read_json(MAX_SCAN_BODY if path in large else MAX_BODY)
         if error is not None:
             self._send(400, {"error": error})
             return
-        if path == "/ignores":
-            status, body = ignore_response("POST", payload)
+        if path == "/decisions":
+            status, body = decisions_response("POST", payload)
+        elif path == "/decisions/save":
+            status, body = decisions_save_response(payload)
+        elif path == "/triage":
+            status, body = triage_response(payload)
+        elif path == "/decisions/export":
+            status, body = decisions_export_response(payload)
         elif path == "/branches":
             status, body = branches_response(payload)
         elif path == "/locate-folder":

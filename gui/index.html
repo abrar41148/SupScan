@@ -63,6 +63,7 @@
               <input id="report" class="file" type="file" accept=".json,application/json" aria-labelledby="report-label">
             </div>
             <button class="open" type="button" id="save" disabled>Save report</button>
+            <button class="open" type="button" id="export-decisions">Export decisions</button>
           </div>
           <p class="help" id="report-help">Open a scan or a saved comparison. Save suggests repo, branch, and time.</p>
         </div>
@@ -97,6 +98,10 @@
         <label class="check">
           <input id="open-only" type="checkbox">
           <span>Open findings only.</span>
+        </label>
+        <label class="check">
+          <input id="group-root" type="checkbox">
+          <span>Group by what to change.</span>
         </label>
       </form>
 
@@ -254,7 +259,8 @@
     };
     const MAX_TARGETS = 4;
     let lastBatchReports = null;
-    const ignores = new Set();
+    const triageState = { rows: new Map(), byPackage: new Map(), writable: false, conflicts: [] };
+    const triageReports = new WeakSet();
     let lastReport = null;
     let lastName = "";
     let lastComparison = null;
@@ -629,12 +635,7 @@
           fixed.append(line("span", "fix-ver", finding.fixed_in));
           block.append(fixed);
         }
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "ignore";
-        button.addEventListener("click", () => toggleIgnore(pkg, finding, block, button));
-        block.append(button);
-        applyIgnored(block, button, findingIgnored(pkg, finding));
+        addDecisionBadge(block, pkg, finding);
         parent.append(block);
       }
       if (Object.hasOwn(pkg, "previous_recommend")) {
@@ -683,6 +684,8 @@
         const scope = pkg.dev ? "dev" : "prod";
         const relationBits = [relation, scope];
         if (pkg.alias) relationBits.push(`as ${pkg.alias}`);
+        const via = viaLabel(pkg);
+        if (via) relationBits.push(via);
         if (pkg.previous_version && pkg.previous_version !== pkg.version) {
           relationBits.push(`was ${pkg.previous_version}`);
         }
@@ -694,6 +697,10 @@
         const body = document.createElement("div");
         body.className = "version-body";
         if (pkg.manifest) body.append(line("p", "meta manifest", pkg.manifest));
+        if (!pkg.direct && Array.isArray(pkg.path) && pkg.path.length) {
+          body.append(line("p", "meta manifest", "Path: " + [...pkg.path, pkg.name].join(" > ")));
+        }
+        addLineBox(body, pkg);
         addFindings(body, pkg);
         inner.append(body);
         version.append(inner);
@@ -706,6 +713,50 @@
 
     function addGrouped(list, packages) {
       for (const versions of groupByName(packages)) addGroup(list, versions);
+    }
+
+    function viaNames(pkg) {
+      return Array.isArray(pkg.via) ? pkg.via.filter((name) => typeof name === "string" && name) : [];
+    }
+
+    function viaLabel(pkg) {
+      const names = viaNames(pkg);
+      if (!names.length) return "";
+      const more = names.length > 3 ? ` +${names.length - 3} more` : "";
+      return (pkg.direct ? "also via " : "via ") + names.slice(0, 3).join(", ") + more;
+    }
+
+    // The same groups as the markdown report's "What to do", from the tree in triage.py.
+    const OUTCOME_GROUPS = [
+      ["remove", "Remove now", "Malware. Accept is not offered."],
+      ["upgrade", "Upgrade", "Direct, and fixed in the same major line."],
+      ["pin", "Pin with a scoped override", "Transitive, and fixed in the same major line. The pin only covers that line below the fix, so other copies are not touched."],
+      ["ask", "Needs your answer", "No fix in the same major line. Is the vulnerable code reachable?"],
+      ["decided", "Decided", ""],
+    ];
+
+    function addRootGroups(panel, packages) {
+      const members = new Map(OUTCOME_GROUPS.map(([key]) => [key, []]));
+      for (const pkg of packages) {
+        const row = rowFor(pkg);
+        const key = !row ? "ask" : row.decision ? "decided" : (members.has(row.outcome) ? row.outcome : "ask");
+        members.get(key).push(pkg);
+      }
+      for (const [key, title, help] of OUTCOME_GROUPS) {
+        const group = members.get(key);
+        if (!group.length) continue;
+        const lineCount = new Set(group.map((pkg) => rowKey(rowFor(pkg)) || pkg.name)).size;
+        panel.append(line("h2", "group-title", `${title} (${lineCount})`));
+        if (help) panel.append(line("p", "help group-help", help));
+        const list = document.createElement("ul");
+        list.className = "packages";
+        addGrouped(list, group);
+        panel.append(list);
+      }
+    }
+
+    function groupingByRoot(packages) {
+      return document.getElementById("group-root").checked && triageState.rows.size > 0;
     }
 
     function addPackage(list, pkg) {
@@ -736,65 +787,297 @@
       return ids;
     }
 
-    function ignoreKey(pkg, finding) {
-      return [pkg.ecosystem || "", pkg.name || "", pkg.version || "", finding.id || ""].join("\n");
+    // A decision covers one package line (one package on one major version). The
+    // server runs the tree (triage.py) and sends one row per line; the page only
+    // shows it and asks the one question the scan cannot answer.
+    function rowKey(row) {
+      return row ? `${row.ecosystem}\n${row.name}\n${row.line}` : "";
     }
 
-    function findingIgnored(pkg, finding) {
-      const base = [pkg.ecosystem || "", pkg.name || "", pkg.version || ""];
-      return advisoryIds(finding).some((id) => ignores.has([...base, id].join("\n")));
-    }
-
-    function rememberIgnores(entries) {
-      ignores.clear();
-      for (const entry of entries || []) {
-        ignores.add([entry.ecosystem || "", entry.name || "", entry.version || "", entry.id || ""].join("\n"));
+    function rememberTriage(rows) {
+      triageState.rows.clear();
+      triageState.byPackage.clear();
+      for (const row of rows || []) {
+        triageState.rows.set(rowKey(row), row);
+        for (const version of row.versions || []) {
+          triageState.byPackage.set(`${row.ecosystem}\n${row.name}\n${version}`, row);
+        }
       }
     }
 
-    function applyIgnored(block, button, ignored) {
-      block.classList.toggle("is-ignored", ignored);
-      const mark = block.querySelector(".ignored-word");
-      if (ignored) {
-        if (!mark) block.prepend(line("p", "ignored-word", "Ignored"));
-        button.textContent = "Restore";
-      } else {
-        if (mark) mark.remove();
-        button.textContent = "Ignore";
-      }
+    function rowFor(pkg) {
+      return triageState.byPackage.get(`${pkg.ecosystem || ""}\n${pkg.name || ""}\n${pkg.version || "-"}`)
+        || triageState.byPackage.get(`${pkg.ecosystem || ""}\n${pkg.name || ""}\n${pkg.version || ""}`)
+        || null;
     }
 
-    async function toggleIgnore(pkg, finding, block, button) {
-      const ignored = !block.classList.contains("is-ignored");
-      button.disabled = true;
+    function lineName(row) {
+      return /^\d/.test(row.line || "") ? `${row.name} ${row.line}.x` : row.name;
+    }
+
+    function describeDecision(entry) {
+      const owner = entry.owner ? ` · ${entry.owner}` : "";
+      const where = entry.draft ? " · local draft, export to apply" : " · in repo";
+      const target = entry.target ? ` to ${entry.target}` : "";
+      const word = { upgrade: "Upgrade", override: "Pin", sidestep: "Sidestep", replace: "Replace", accept: "Accept" }[entry.decision] || entry.decision;
+      let text;
+      if (entry.status === "expired") text = `Accept expired ${entry.expires}`;
+      else if (entry.status === "stale-version") text = `Accepted for ${entry.version}, re-confirm`;
+      else if (entry.status === "new-advisory") text = `New advisory since the ${entry.decision} decision`;
+      else if (entry.status === "resolved") text = "Resolved";
+      else if (entry.decision === "accept") text = entry.expires ? `Accepted until ${entry.expires}` : "Accepted, no expiry";
+      else text = `${word}${target} planned` + (entry.expires ? `, due ${entry.expires}` : "");
+      return text + owner + where;
+    }
+
+    // The line decision as it applies to one advisory.
+    function addDecisionBadge(block, pkg, finding) {
+      const row = rowFor(pkg);
+      const entry = row && row.decision;
+      if (!entry) return;
+      const ids = new Set(entry.ids || []);
+      const covered = [...advisoryIds(finding), finding.cve].some((id) => id && ids.has(id));
+      const status = covered ? entry.status : "new-advisory";
+      const shown = { ...entry, status };
+      block.classList.toggle("is-ignored", entry.decision === "accept" && status === "active");
+      block.classList.toggle("is-expired", status !== "active" && status !== "resolved");
+      block.prepend(line("p", "ignored-word", describeDecision(shown)));
+      if (entry.note) block.querySelector(".ignored-word").title = entry.note;
+    }
+
+    function stepsText(row, autoOnly) {
+      return (row.steps || []).filter((step) => !autoOnly || step.auto).map((step) => step.text).join(" · ");
+    }
+
+    function addLineBox(body, pkg) {
+      const row = rowFor(pkg);
+      if (!row) return;
+      const box = document.createElement("div");
+      box.className = "decide-line";
+      const head = line("p", "decide-path", "");
+      head.append(line("span", "decide-crumbs", stepsText(row, true)));
+      const label = row.decision ? describeDecision(row.decision) : (row.label || "");
+      head.append(line("span", "decide-outcome", label));
+      box.append(head);
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "ignore";
+      button.setAttribute("aria-expanded", "false");
+      button.textContent = row.decision ? `Change decision for ${lineName(row)}` : `Decide for ${lineName(row)}`;
+      button.addEventListener("click", () => toggleStepper(box, button, row));
+      box.append(button);
+      body.append(box);
+    }
+
+    function plusDays(days) {
+      const when = new Date();
+      when.setDate(when.getDate() + days);
+      return `${when.getFullYear()}-${String(when.getMonth() + 1).padStart(2, "0")}-${String(when.getDate()).padStart(2, "0")}`;
+    }
+
+    function choiceButtons(options, onPick, chosen) {
+      const wrap = document.createElement("div");
+      wrap.className = "decide-choices";
+      wrap.setAttribute("role", "group");
+      for (const [value, label] of options) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "ignore";
+        button.textContent = label;
+        button.setAttribute("aria-pressed", String(value === chosen));
+        button.addEventListener("click", () => {
+          for (const other of wrap.querySelectorAll("button")) other.setAttribute("aria-pressed", "false");
+          button.setAttribute("aria-pressed", "true");
+          onPick(value);
+        });
+        wrap.append(button);
+      }
+      return wrap;
+    }
+
+    function decideField(name, label, value, type = "text") {
+      const wrap = document.createElement("label");
+      wrap.className = "decide-field";
+      wrap.append(line("span", "", label));
+      const field = document.createElement("input");
+      field.type = type;
+      field.name = name;
+      field.value = value || "";
+      if (type === "text") field.maxLength = name === "note" ? 1000 : 200;
+      wrap.append(field);
+      return wrap;
+    }
+
+    function toggleStepper(box, button, row) {
+      const open = box.querySelector(".decide-form");
+      if (open) {
+        open.remove();
+        button.setAttribute("aria-expanded", "false");
+        return;
+      }
+      const current = row.decision || null;
+      const answered = (current && (current.path || []).find((step) => step.startsWith("reachable:"))) || "";
+      const form = document.createElement("form");
+      form.className = "decide-form";
+      const card = document.createElement("div");
+      card.className = "decide-card";
+      const state = { decision: null, reachable: answered.split(":")[1] || null };
+
+      const showCard = () => {
+        card.replaceChildren();
+        let decision = null;
+        let title = "";
+        let expires = current && current.expires;
+        let noteRequired = false;
+        if (row.outcome === "remove") {
+          decision = "replace";
+          title = "Remove now: malware always fails, accept is not offered.";
+        } else if (row.outcome === "upgrade" || row.outcome === "pin") {
+          decision = row.outcome === "upgrade" ? "upgrade" : "override";
+          title = row.outcome === "upgrade"
+            ? `Upgrade ${row.name} to ${row.target}.`
+            : `Pin ${row.name}@${row.pin} to ${row.target}.`;
+        } else if (state.reachable === "no") {
+          decision = "accept";
+          noteRequired = true;
+          title = `Accept ${lineName(row)}${row.dev ? " (dev-only)" : ""}. Say why in the note.`;
+          if (!expires) expires = plusDays(row.dev ? 180 : 90);
+        } else if (state.reachable === "yes") {
+          decision = state.decision;
+          title = decision ? "" : "Pick the change:";
+          card.append(choiceButtons(
+            [["upgrade", `Major upgrade${row.target ? " to " + row.target : ""}`], ["replace", "Replace the package"], ["sidestep", "Sidestep (config or code)"]],
+            (value) => { state.decision = value; showCard(); },
+            state.decision,
+          ));
+        }
+        if (title) card.prepend(line("p", "decide-title", title));
+        if (!decision) return;
+        card.append(
+          decideField("owner", "Owner", current && current.owner),
+          decideField("expires", decision === "accept" ? "Expires" : "Due", expires, "date"),
+          decideField("note", noteRequired ? "Note (required)" : "Note", current && current.note),
+        );
+        if (noteRequired) card.querySelector('[name="note"]').required = true;
+        const actions = document.createElement("div");
+        actions.className = "decide-actions";
+        const save = document.createElement("button");
+        save.type = "submit";
+        save.className = "ignore";
+        save.textContent = triageState.writable ? "Save to repo" : "Save draft";
+        actions.append(save);
+        if (current) {
+          const remove = document.createElement("button");
+          remove.type = "button";
+          remove.className = "ignore";
+          remove.textContent = "Remove decision";
+          remove.addEventListener("click", () => submitDecision(form, row, { decision: null }));
+          actions.append(remove);
+        }
+        card.append(actions);
+        form.dataset.decision = decision;
+      };
+
+      form.append(line("p", "decide-crumbs", stepsText(row, true)));
+      if (!["remove", "upgrade", "pin"].includes(row.outcome)) {
+        if (!state.reachable && row.suggest && row.suggest.reachable) state.reachable = row.suggest.reachable;
+        form.append(line("p", "decide-question", "Is the vulnerable code reachable in your use?"));
+        form.append(choiceButtons(
+          [["no", "Not reachable"], ["yes", "Reachable"]],
+          (value) => { state.reachable = value; state.decision = null; showCard(); },
+          state.reachable,
+        ));
+      }
+      form.append(card);
+      const status = line("p", "help decide-status", "");
+      status.setAttribute("aria-live", "polite");
+      form.append(status);
+      showCard();
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const data = new FormData(form);
+        const path = (row.steps || []).filter((step) => step.auto).map((step) => `${step.node}:${step.answer}`);
+        if (state.reachable) path.push(`reachable:${state.reachable}`);
+        submitDecision(form, row, {
+          decision: form.dataset.decision,
+          target: ["upgrade", "override"].includes(form.dataset.decision) ? (row.target || "") : "",
+          path,
+          owner: data.get("owner"),
+          expires: data.get("expires"),
+          note: data.get("note"),
+        });
+      });
+      box.append(form);
+      button.setAttribute("aria-expanded", "true");
+      (form.querySelector(".decide-choices button") || form.querySelector("input, button")).focus();
+    }
+
+    async function submitDecision(form, row, fields) {
+      const status = form.querySelector(".decide-status");
+      const controls = [...form.querySelectorAll("button, input, select")];
+      for (const control of controls) control.disabled = true;
+      const entry = {
+        ecosystem: row.ecosystem,
+        name: row.name,
+        line: row.line,
+        version: (row.versions || []).length === 1 ? row.versions[0] : "",
+        ids: row.ids,
+        ...fields,
+      };
       try {
-        const response = await fetch("/ignores", {
+        const url = triageState.writable ? "/decisions/save" : "/decisions";
+        const body = triageState.writable ? { ...entry, folder: lastReport.target } : entry;
+        const response = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const payload = await response.json();
+        if (!response.ok) {
+          status.textContent = (payload && payload.error) || "The decision was not saved.";
+          return;
+        }
+        if (triageState.writable) {
+          lastReport.decisions = payload.decisions;
+          lastReport.decisions_source = "supply-scan-decisions.json";
+        }
+        await refreshTriage(lastReport, true);
+        reportHelp.textContent = triageState.writable ? `Saved to ${payload.saved_to}` : "Saved as a local draft. Export decisions to commit it.";
+      } catch (err) {
+        status.textContent = "The decision was not saved.";
+      } finally {
+        for (const control of controls) if (control.isConnected) control.disabled = false;
+      }
+    }
+
+    // Asks the server to run the tree for this report with the current decisions.
+    async function refreshTriage(report, rerender) {
+      if (!report) return;
+      try {
+        const response = await fetch("/triage", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            ecosystem: pkg.ecosystem || "",
-            name: pkg.name || "",
-            version: pkg.version || "",
-            id: finding.id || "",
-            ignored,
+            report,
+            strict: document.getElementById("strict").checked,
+            decisions: report.decisions || [],
           }),
         });
+        if (!response.ok) {
+          // an older server has no /triage: say so instead of quietly showing no Decide buttons
+          if (response.status === 404) {
+            triageReports.add(report);
+            reportHelp.textContent = "Decide needs a newer server. Stop it and run python -m supply_scan.serve again.";
+          }
+          return;
+        }
         const payload = await response.json();
-        if (!response.ok) return;
-        rememberIgnores(payload.ignores);
-        applyIgnored(block, button, ignored);
-      } catch (err) {
-        return;
-      } finally {
-        button.disabled = false;
-      }
-    }
-
-    async function loadIgnores() {
-      try {
-        const response = await fetch("/ignores");
-        if (!response.ok) return;
-        rememberIgnores((await response.json()).ignores);
+        triageReports.add(report);
+        report.triage = payload.triage;
+        report.exit_code = payload.exit_code;
+        triageState.writable = Boolean(payload.writable);
+        triageState.conflicts = payload.conflicts || [];
+        if (rerender && lastReport === report && viewKind === "report") renderReport(report, lastName);
       } catch (err) {
         return;
       }
@@ -1160,17 +1443,6 @@
             fixed.append(line("span", "fix-ver", advisory.fixed_in));
             block.append(fixed);
           }
-          const button = document.createElement("button");
-          button.type = "button";
-          button.className = "ignore";
-          const pkg = {
-            ecosystem: row.ecosystem,
-            name: row.name,
-            version: advisory.version || "",
-          };
-          button.addEventListener("click", () => toggleIgnore(pkg, advisory, block, button));
-          block.append(button);
-          applyIgnored(block, button, ignores.has(ignoreKey(pkg, advisory)));
         }
         parent.append(block);
       }
@@ -1367,6 +1639,8 @@
       lastReport = data;
       lastName = filename;
       viewKind = "report";
+      rememberTriage(data.triage);
+      if (!triageReports.has(data)) refreshTriage(data, true);
       document.getElementById("save").disabled = false;
       const vulnerable = data.packages.filter((pkg) => pkg && pkg.vulns && pkg.vulns.length);
       const unchecked = data.packages.filter(
@@ -1389,7 +1663,15 @@
       }
       const panel = panels.report;
       panel.replaceChildren();
-      if (vulnerable.length) {
+      if (triageState.conflicts.length) {
+        const note = line("div", "decide-conflicts", "");
+        note.append(line("p", "decide-title", "Decisions that pull against each other"));
+        for (const text of triageState.conflicts) note.append(line("p", "", text));
+        panel.append(note);
+      }
+      if (vulnerable.length && groupingByRoot(vulnerable)) {
+        addRootGroups(panel, vulnerable);
+      } else if (vulnerable.length) {
         const list = document.createElement("ul");
         list.className = "packages";
         addGrouped(list, vulnerable);
@@ -1844,6 +2126,7 @@
     function isManifest(name, relative) {
       const lower = String(name || "").toLowerCase();
       if (manifestNames.has(lower)) return true;
+      if (name === "supply-scan-decisions.json") return !String(relative || "").replace(/\\/g, "/").includes("/");
       if (lower.startsWith("requirements") && lower.endsWith(".txt")) return true;
       if (lower === "deps.json" || lower.endsWith(".deps.json")) return true;
       if (lower === "pylock.toml" || (lower.startsWith("pylock.") && lower.endsWith(".toml"))) return true;
@@ -2144,6 +2427,27 @@
       }
     });
 
+    document.getElementById("export-decisions").addEventListener("click", async () => {
+      const report = viewKind === "report" && lastReport ? lastReport : null;
+      try {
+        const response = await fetch("/decisions/export", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ report }),
+        });
+        const payload = await response.json();
+        if (!response.ok || typeof payload.text !== "string") {
+          reportHelp.textContent = (payload && payload.error) || "The decisions could not be exported.";
+          return;
+        }
+        await writeFile(payload.filename, payload.text, "application/json", "Decisions file", ".json");
+        const word = payload.count === 1 ? "1 decision" : `${payload.count} decisions`;
+        reportHelp.textContent = `${word}. Commit ${payload.filename} at the repo root so scans and CI use it.`;
+      } catch (err) {
+        reportHelp.textContent = "The decisions could not be exported.";
+      }
+    });
+
     document.getElementById("save-compare").addEventListener("click", () => {
       if (!lastComparison) return;
       const documentBody = comparisonDocument();
@@ -2181,6 +2485,11 @@
 
     document.getElementById("open-only").addEventListener("change", (event) => {
       document.body.classList.toggle("open-only", event.target.checked);
+    });
+
+    document.getElementById("group-root").addEventListener("change", (event) => {
+      savePrefs({ group_by: event.target.checked ? "root" : "package" });
+      if (viewKind === "report" && lastReport) renderReport(lastReport, lastName);
     });
 
     document.getElementById("compare").addEventListener("click", () => {
@@ -2267,6 +2576,11 @@
       const select = document.getElementById("theme");
       const picker = document.getElementById("accent-pick");
       const seed = {};
+      const groupRoot = document.getElementById("group-root");
+      if (prefs.group_by && groupRoot.checked !== (prefs.group_by === "root")) {
+        groupRoot.checked = prefs.group_by === "root";
+        if (viewKind === "report" && lastReport) renderReport(lastReport, lastName);
+      }
       if (prefs.theme && THEMES.some((theme) => theme.id === prefs.theme)) {
         select.value = prefs.theme;
         document.documentElement.dataset.theme = prefs.theme;
@@ -2315,7 +2629,6 @@
     route();
     setupThemePicker();
     setupHistoryTools();
-    loadIgnores();
     loadScans();
   </script>
 </body>

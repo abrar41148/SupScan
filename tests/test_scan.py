@@ -9,6 +9,7 @@ import zipfile
 import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import date
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -34,12 +35,20 @@ from supply_scan.cli import main
 from supply_scan.compare import compare_reports
 from supply_scan.scans import delete_scan, list_scans, load_scan, save_scan, set_pinned
 from supply_scan.serve import compare_response, delete_response, pin_response
-from supply_scan.ignore import read_ignores, set_ignored
+from supply_scan import decisions as decide
+from supply_scan.decisions import DecisionsError, parse_decisions, read_local, set_local
 from supply_scan import ansi, banner
 from supply_scan.progress import Progress
 from supply_scan.markdown import render_markdown
-from supply_scan.report import Snapshot, exit_code, render_json, render_text, snapshot_from_report
-from supply_scan.serve import ignore_response, markdown_response
+from supply_scan.report import Snapshot, exit_code, finding_fails, render_json, render_text, snapshot_from_report
+from supply_scan.serve import (
+    decisions_export_response,
+    decisions_response,
+    decisions_save_response,
+    markdown_response,
+    triage_response,
+)
+from supply_scan import triage
 from supply_scan.run import TargetSpec, run_batch, run_scan
 from supply_scan.locate import find_folder
 from supply_scan.serve import _branch_list_error, batch_scan_response, branches_response, locate_response, scan_response
@@ -2885,10 +2894,12 @@ class RunScanTests(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertEqual(body["error"], f"Not a directory: {missing}")
 
-    def test_ignore_is_saved_and_does_not_change_the_exit_code(self):
+    def test_local_decision_is_saved_and_does_not_change_the_exit_code(self):
         def plant(packages, cache=None):
             packages[0].vulns = [Finding("GHSA-dev", None, "high", "", "1.2.4", "vulnerability", True)]
+            packages[0].recommend = "1.2.4"
 
+        entry = {"ecosystem": "npm", "name": "left-pad", "line": "1", "version": "1.2.3", "ids": ["GHSA-dev"]}
         with tempfile.TemporaryDirectory() as tmp:
             tree = Path(tmp) / "tree"
             tree.mkdir()
@@ -2896,68 +2907,66 @@ class RunScanTests(unittest.TestCase):
                 json.dumps({"dependencies": {"left-pad": "1.2.3"}}),
                 encoding="utf-8",
             )
-            ignore_file = Path(tmp) / "ignore.json"
-            saved = set_ignored(
-                {
-                    "ecosystem": "npm",
-                    "name": "left-pad",
-                    "version": "1.2.3",
-                    "id": "GHSA-dev",
-                },
-                True,
-                ignore_file,
-            )
+            local = Path(tmp) / "decisions.json"
+            saved = set_local({**entry, "decision": "accept", "owner": "sam"}, local)
             self.assertEqual(len(saved), 1)
-            again = set_ignored(
-                {
-                    "ecosystem": "npm",
-                    "name": "left-pad",
-                    "version": "1.2.3",
-                    "id": "GHSA-dev",
-                },
-                True,
-                ignore_file,
-            )
-            self.assertEqual(again, saved)
-            self.assertEqual(read_ignores(ignore_file), saved)
+            self.assertEqual(saved[0]["decision"], "accept")
+            self.assertTrue(saved[0]["decided"])
+            self.assertEqual(read_local(local), saved)
             with patch("supply_scan.run.query_osv", plant):
                 report = run_scan(str(tree), strict=False, use_cache=False)
             self.assertEqual(report["exit_code"], 1)
-            self.assertEqual(read_ignores(ignore_file), saved)
-            cleared = set_ignored(
-                {
-                    "ecosystem": "npm",
-                    "name": "left-pad",
-                    "version": "1.2.3",
-                    "id": "GHSA-dev",
-                },
-                False,
-                ignore_file,
-            )
+            self.assertNotIn("decision", report["packages"][0]["vulns"][0])
+            self.assertEqual(report["triage"][0]["outcome"], "upgrade")
+            cleared = set_local({**entry, "decision": None}, local)
             self.assertEqual(cleared, [])
 
-    def test_ignore_request_needs_an_advisory(self):
+    def test_old_ignore_list_reads_as_accepts(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "ignore.json"
-            with patch("supply_scan.ignore.default_ignore_path", return_value=path):
-                missing, body = ignore_response("POST", {"ignored": True, "name": "lodash"})
-                saved, payload = ignore_response(
-                    "POST",
-                    {
-                        "ignored": True,
-                        "ecosystem": "npm",
-                        "name": "lodash",
-                        "version": "4.17.20",
-                        "id": "GHSA-1",
-                    },
+            Path(tmp, "ignore.json").write_text(
+                json.dumps([{"ecosystem": "npm", "name": "lodash", "version": "4.17.20", "id": "GHSA-1"}]),
+                encoding="utf-8",
+            )
+            found = read_local(Path(tmp) / "decisions.json")
+        self.assertEqual(found, [{
+            "ecosystem": "npm", "name": "lodash", "line": "4", "version": "4.17.20", "ids": ["GHSA-1"],
+            "decision": "accept",
+        }])
+
+    def test_decision_request_needs_ids_and_a_known_kind(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "decisions.json"
+            with patch("supply_scan.decisions.default_local_path", return_value=path):
+                missing, body = decisions_response("POST", {"decision": "accept", "ecosystem": "npm", "name": "lodash"})
+                odd, odd_body = decisions_response(
+                    "POST", {"decision": "ignore", "ecosystem": "npm", "name": "lodash", "ids": ["GHSA-1"]},
                 )
-                listed, again = ignore_response("GET")
-            self.assertEqual(missing, 400)
-            self.assertIn("advisory", body["error"])
-            self.assertEqual(saved, 200)
-            self.assertEqual(payload["ignores"][0]["id"], "GHSA-1")
-            self.assertEqual(listed, 200)
-            self.assertEqual(again["ignores"], payload["ignores"])
+                late, late_body = decisions_response(
+                    "POST",
+                    {"decision": "accept", "ecosystem": "npm", "name": "lodash", "ids": ["GHSA-1"], "expires": "soon"},
+                )
+                saved, payload = decisions_response(
+                    "POST",
+                    {"decision": "override", "ecosystem": "npm", "name": "lodash", "line": "4",
+                     "ids": ["GHSA-1"], "target": "4.17.21", "owner": "sam"},
+                )
+                listed, again = decisions_response("GET")
+                exported, file_body = decisions_export_response({"report": {"packages": [], "decisions": [
+                    {"ecosystem": "npm", "name": "react", "line": "18", "ids": ["GHSA-2"], "decision": "accept"},
+                ]}})
+        self.assertEqual(missing, 400)
+        self.assertEqual(body["error"], "At least one advisory id is required")
+        self.assertEqual(odd, 400)
+        self.assertIn("override", odd_body["error"])
+        self.assertEqual(late, 400)
+        self.assertIn("date", late_body["error"])
+        self.assertEqual(saved, 200)
+        self.assertEqual(payload["decisions"][0]["target"], "4.17.21")
+        self.assertEqual(again["decisions"], payload["decisions"])
+        self.assertEqual(exported, 200)
+        written = json.loads(file_body["text"])
+        self.assertEqual(written["version"], 2)
+        self.assertEqual([item["name"] for item in written["decisions"]], ["lodash", "react"])
 
     def test_blank_target_is_rejected(self):
         code, body = scan_response({"target": "  "})
@@ -3561,7 +3570,7 @@ class MarkdownTests(unittest.TestCase):
         ]))
         self.assertIn("# supply-scan: FAIL (exit 1)", report)
         self.assertIn("2 packages fail (1 direct, 1 transitive)", report)
-        self.assertEqual(report.count("| uuid |"), 1)
+        self.assertEqual(report.split("## Direct dependencies")[1].count("| uuid |"), 1)
         self.assertIn("8.3.2, 9.0.1", report)
         self.assertIn("[GHSA-uuid](https://osv.dev/vulnerability/GHSA-uuid) / [CVE-2026-1](https://osv.dev/vulnerability/CVE-2026-1)", report)
         self.assertIn("<details><summary>uuid: 1 advisories across 2 version(s)</summary>", report)
@@ -3814,6 +3823,638 @@ class AnsiTests(unittest.TestCase):
         self.assertIn("PASS", ansi.strip(ansi.verdict(0)))
         self.assertIn("FAIL", ansi.strip(ansi.verdict(1)))
         self.assertIn("ERROR", ansi.strip(ansi.verdict(2)))
+
+
+PNPM_GRAPH = """
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      next:
+        specifier: ^14.0.0
+        version: 14.0.0(react@18.2.0)
+      react:
+        specifier: ^18
+        version: 18.2.0
+      string-width-cjs:
+        specifier: npm:string-width@^4.2.0
+        version: string-width@4.2.3
+      '@acme/ui':
+        specifier: workspace:*
+        version: link:packages/ui
+    devDependencies:
+      vitest:
+        specifier: ^1.0.0
+        version: 1.6.0
+
+  packages/ui:
+    dependencies:
+      react:
+        specifier: ^18
+        version: 18.2.0
+
+packages:
+
+  next@14.0.0:
+    resolution: {integrity: sha512-a}
+    peerDependencies:
+      react: ^18
+  postcss@8.4.31:
+    resolution: {integrity: sha512-b}
+  nanoid@3.3.6:
+    resolution: {integrity: sha512-c}
+  react@18.2.0:
+    resolution: {integrity: sha512-d}
+    peerDependencies:
+      scheduler: ^0.23.0
+  scheduler@0.23.0:
+    resolution: {integrity: sha512-h}
+  string-width@4.2.3:
+    resolution: {integrity: sha512-e}
+  vitest@1.6.0:
+    resolution: {integrity: sha512-f}
+  vite@5.0.0:
+    resolution: {integrity: sha512-g}
+
+snapshots:
+
+  next@14.0.0(react@18.2.0):
+    dependencies:
+      postcss: 8.4.31
+      react: 18.2.0
+    transitivePeerDependencies:
+      - supports-color
+  postcss@8.4.31:
+    dependencies:
+      nanoid: 3.3.6
+  nanoid@3.3.6: {}
+  react@18.2.0:
+    dependencies:
+      scheduler: 0.23.0
+  scheduler@0.23.0: {}
+  string-width@4.2.3: {}
+  vitest@1.6.0:
+    dependencies:
+      vite: 5.0.0
+      nanoid: 3.3.6
+  vite@5.0.0: {}
+"""
+
+PNPM_GRAPH_V6 = """
+lockfileVersion: '6.0'
+
+dependencies:
+  next:
+    specifier: ^14.0.0
+    version: 14.0.0(react@18.2.0)
+
+devDependencies:
+  vitest:
+    specifier: ^1.0.0
+    version: 1.6.0
+
+packages:
+
+  /next@14.0.0(react@18.2.0):
+    resolution: {integrity: sha512-a}
+    peerDependencies:
+      react: ^18
+    dependencies:
+      postcss: 8.4.31
+    dev: false
+
+  /postcss@8.4.31:
+    resolution: {integrity: sha512-b}
+    dependencies:
+      nanoid: 3.3.6
+    dev: false
+
+  /nanoid@3.3.6:
+    resolution: {integrity: sha512-c}
+    dev: false
+
+  /vitest@1.6.0:
+    resolution: {integrity: sha512-f}
+    dependencies:
+      vite: 5.0.0
+    dev: true
+
+  /vite@5.0.0:
+    resolution: {integrity: sha512-g}
+    dev: true
+"""
+
+
+def _vuln(osv_id, severity="high", kind="vulnerability", cve=None, related=()):
+    return Finding(osv_id, cve, severity, "bad thing", "9.9.9", kind, True, tuple(related))
+
+
+class GraphTests(unittest.TestCase):
+    def _pnpm(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "pnpm-lock.yaml").write_text(text, encoding="utf-8")
+            return {pkg.name: pkg for pkg in scan_tree(Path(tmp))}
+
+    def test_pnpm_v9_snapshots_give_each_package_the_direct_dependencies_behind_it(self):
+        found = self._pnpm(PNPM_GRAPH)
+        self.assertEqual(found["postcss"].via, ["next"])
+        self.assertEqual(found["postcss"].path, ["next"])
+        self.assertEqual(found["nanoid"].via, ["next", "vitest"])
+        self.assertEqual(found["nanoid"].path, ["vitest"])
+        self.assertEqual(found["next"].via, [])
+        self.assertIsNone(found["next"].path)
+        # next names react as a peer, so next does not bring react in
+        self.assertTrue(found["react"].direct)
+        self.assertEqual(found["react"].via, [])
+        # a peer nothing else reaches (autoInstallPeers) keeps the peer edge
+        self.assertEqual(found["scheduler"].via, ["react"])
+        # an alias importer points at the real package; a link is a workspace, not a package
+        self.assertTrue(found["string-width"].direct)
+        self.assertNotIn("@acme/ui", found)
+
+    def test_pnpm_v9_marks_packages_only_dev_dependencies_reach_as_dev(self):
+        found = self._pnpm(PNPM_GRAPH)
+        self.assertTrue(found["vite"].dev)
+        self.assertFalse(found["vite"].direct)
+        self.assertFalse(found["nanoid"].dev)
+        self.assertFalse(found["postcss"].dev)
+
+    def test_pnpm_v6_package_blocks_give_the_same_graph(self):
+        found = self._pnpm(PNPM_GRAPH_V6)
+        self.assertEqual(found["postcss"].via, ["next"])
+        self.assertEqual(found["nanoid"].via, ["next"])
+        self.assertEqual(found["nanoid"].path, ["next", "postcss"])
+        self.assertEqual(found["vite"].via, ["vitest"])
+        self.assertTrue(found["vite"].dev)
+        self.assertTrue(found["next"].direct)
+
+    def test_npm_and_yarn_peers_do_not_count_as_bringing_a_package_in(self):
+        lock = {
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"dependencies": {"next": "^14", "react": "^18", "next-auth": "^4"}},
+                "node_modules/next": {"version": "14.0.0", "peerDependencies": {"react": "^18"}},
+                "node_modules/next-auth": {"version": "4.0.0", "peerDependencies": {"next": "^14"}},
+                "node_modules/react": {"version": "18.2.0"},
+            },
+        }
+        yarn = """
+# yarn lockfile v1
+
+next-auth@^4:
+  version "4.0.0"
+  peerDependencies:
+    next "^14"
+
+next@^14:
+  version "14.0.0"
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "a").mkdir()
+            Path(tmp, "a", "package-lock.json").write_text(json.dumps(lock), encoding="utf-8")
+            Path(tmp, "b").mkdir()
+            Path(tmp, "b", "yarn.lock").write_text(yarn, encoding="utf-8")
+            Path(tmp, "b", "package.json").write_text(
+                json.dumps({"dependencies": {"next-auth": "^4", "next": "^14"}}), encoding="utf-8",
+            )
+            found = {(pkg.manifest, pkg.name): pkg for pkg in scan_tree(Path(tmp))}
+        self.assertEqual(found[("a/package-lock.json", "next")].via, [])
+        self.assertEqual(found[("a/package-lock.json", "react")].via, [])
+        self.assertEqual(found[("b/yarn.lock", "next")].via, [])
+
+    def test_npm_lock_graph_follows_nested_node_modules(self):
+        lock = {
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"dependencies": {"a": "^1"}, "devDependencies": {"d": "^1"}},
+                "node_modules/a": {"version": "1.0.0", "dependencies": {"b": "^2"}},
+                "node_modules/a/node_modules/b": {"version": "2.0.0", "dependencies": {"c": "^1"}},
+                "node_modules/b": {"version": "1.0.0", "dev": True},
+                "node_modules/c": {"version": "1.0.0"},
+                "node_modules/d": {"version": "1.0.0", "dev": True, "dependencies": {"c": "^1", "b": "^1"}},
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "package-lock.json").write_text(json.dumps(lock), encoding="utf-8")
+            found = scan_tree(Path(tmp))
+        rows = {(pkg.name, pkg.version): pkg for pkg in found}
+        self.assertEqual(rows[("b", "2.0.0")].via, ["a"])
+        self.assertEqual(rows[("b", "1.0.0")].via, ["d"])
+        self.assertEqual(rows[("c", "1.0.0")].via, ["a", "d"])
+        self.assertEqual(rows[("c", "1.0.0")].path, ["d"])
+        self.assertEqual(rows[("a", "1.0.0")].via, [])
+
+    def test_yarn_lock_graph_starts_at_the_package_json_dependencies(self):
+        lock = """
+# yarn lockfile v1
+
+lodash@^4.17.21:
+  version "4.17.21"
+  dependencies:
+    "@scope/pkg" "^1.2.3"
+    something "^1.0.0"
+
+"@scope/pkg@^1.2.3":
+  version "1.2.3"
+
+something@^1.0.0:
+  version "1.0.0"
+
+vitest@^1.6.0:
+  version "1.6.0"
+  dependencies:
+    something "^1.0.0"
+    vite "^5.0.0"
+
+vite@^5.0.0:
+  version "5.0.0"
+"""
+        package = {"dependencies": {"lodash": "^4.17.21"}, "devDependencies": {"vitest": "^1.6.0"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "yarn.lock").write_text(lock, encoding="utf-8")
+            Path(tmp, "package.json").write_text(json.dumps(package), encoding="utf-8")
+            found = {pkg.name: pkg for pkg in scan_tree(Path(tmp))}
+        self.assertEqual(found["@scope/pkg"].via, ["lodash"])
+        self.assertEqual(found["@scope/pkg"].path, ["lodash"])
+        self.assertEqual(found["something"].via, ["lodash", "vitest"])
+        self.assertEqual(found["vite"].via, ["vitest"])
+        self.assertEqual(found["lodash"].via, [])
+
+    def test_lockfiles_without_a_graph_leave_via_unset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "requirements.txt").write_text("requests==2.31.0\n", encoding="utf-8")
+            found = scan_tree(Path(tmp))
+        self.assertIsNone(found[0].via)
+        report = json.loads(render_json(Snapshot("t", None, None, found)))
+        self.assertNotIn("via", report["packages"][0])
+        self.assertNotIn("path", report["packages"][0])
+
+    def test_dedupe_merges_via_and_keeps_the_shorter_path(self):
+        first = Package("npm", "c", "1.0.0", False, False, "a/pnpm-lock.yaml", via=["a"], path=["a", "b"])
+        second = Package("npm", "c", "1.0.0", False, False, "b/pnpm-lock.yaml", via=["d"], path=["d"])
+        merged = dedupe([first, second])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0].via, ["a", "d"])
+        self.assertEqual(merged[0].path, ["d"])
+
+    def test_json_round_trip_keeps_via_and_old_reports_still_load(self):
+        package = Package("npm", "c", "1.0.0", False, False, "pnpm-lock.yaml", via=["a"], path=["a", "b"])
+        again = snapshot_from_report(json.loads(render_json(Snapshot("t", None, None, [package]))))
+        self.assertEqual(again.packages[0].via, ["a"])
+        self.assertEqual(again.packages[0].path, ["a", "b"])
+        old = snapshot_from_report({"packages": [{"ecosystem": "npm", "name": "c", "version": "1.0.0"}]})
+        self.assertIsNone(old.packages[0].via)
+        self.assertIsNone(old.packages[0].path)
+
+    def test_compare_keeps_via(self):
+        row = {"ecosystem": "npm", "name": "c", "version": "1.0.0", "via": ["a"],
+               "vulns": [{"id": "GHSA-1", "severity": "high"}]}
+        data = compare_reports({"packages": [row]}, {"packages": []})
+        self.assertEqual(data["rows"][0]["current"][0]["via"], ["a"])
+
+    def test_text_report_shows_the_chain(self):
+        package = Package("npm", "nanoid", "3.3.6", False, False, "pnpm-lock.yaml",
+                          vulns=[_vuln("GHSA-q")], via=["next", "vitest"], path=["next", "postcss"])
+        text = render_text(Snapshot("t", None, None, [package]))
+        self.assertIn("via next > postcss > nanoid (and 1 other direct dependency)", text)
+
+    def _failing(self):
+        return [
+            Package("npm", "next", "14.0.0", True, False, "pnpm-lock.yaml",
+                    vulns=[_vuln("GHSA-n", "critical")], recommend="14.2.25", via=[]),
+            Package("npm", "postcss", "8.4.31", False, False, "pnpm-lock.yaml",
+                    vulns=[_vuln("GHSA-p")], recommend="8.4.32", via=["next"], path=["next"]),
+            Package("npm", "nanoid", "3.3.6", False, False, "pnpm-lock.yaml",
+                    vulns=[_vuln("GHSA-q")], recommend="3.3.8", via=["next", "vitest"], path=["next", "postcss"]),
+            Package("PyPI", "requests", "2.0.0", False, False, "requirements.txt", vulns=[_vuln("GHSA-r")]),
+        ]
+
+    def test_markdown_sorts_failing_lines_with_the_tree(self):
+        packages = self._failing() + [
+            Package("npm", "hubspot", "1.0.0", True, False, "pnpm-lock.yaml", via=[]),
+            Package("npm", "axios", "0.1.0", False, False, "pnpm-lock.yaml",
+                    vulns=[_vuln("GHSA-a", "critical")], recommend="1.20.0", via=["hubspot"], path=["hubspot"]),
+        ]
+        text = render_markdown(Snapshot("t", None, None, packages))
+        self.assertIn("## What to do", text)
+        self.assertIn("5 failing package lines (one package on one major version): 1 to upgrade, 2 to pin, "
+                      "2 waiting for an answer.", text)
+        self.assertIn("| next 14.x | 14.0.0 | 14.2.25 | critical | postcss 8.x |", text)
+        self.assertIn("| nanoid 3.x | 3.3.6 | `>=3.0.0 <3.3.8` | 3.3.8 | high | 2: next, vitest |", text)
+        self.assertIn('"nanoid@>=3.0.0 <3.3.8": "3.3.8"', text)
+        self.assertIn("| axios 0.1.x | 0.1.0 | fix only in 1.20.0, a new major | critical | - |", text)
+        self.assertIn("```mermaid", text)
+        self.assertIn('upgrade["Upgrade (1)"]', text)
+        self.assertIn("| requests 2.x | 2.0.0 | no single fixed version | high | - |", text)
+        self.assertLess(text.index("## What to do"), text.index("## Direct dependencies"))
+
+    def test_markdown_without_a_graph_still_sorts_but_names_no_parents(self):
+        package = Package("PyPI", "requests", "2.0.0", False, False, "requirements.txt",
+                          vulns=[_vuln("GHSA-r")], recommend="2.0.1")
+        text = render_markdown(Snapshot("t", None, None, [package]))
+        self.assertIn("| requests 2.x | 2.0.0 | `>=2.0.0 <2.0.1` | 2.0.1 | high | - |", text)
+        self.assertNotIn("Comes in through", text)
+        self.assertNotIn("pnpm", text)
+
+
+class TriageTests(unittest.TestCase):
+    def _pkg(self, name, version, findings, recommend=None, direct=False, dev=False, via=None, eco="npm"):
+        return Package(eco, name, version, direct, dev, "pnpm-lock.yaml", vulns=findings, recommend=recommend,
+                       via=via if via is not None else ([] if direct else ["root"]))
+
+    def test_lines_split_by_major_and_0x_minor(self):
+        packages = [
+            self._pkg("minimatch", "3.0.4", [_vuln("G-1")], "3.1.4"),
+            self._pkg("minimatch", "3.0.5", [_vuln("G-1")], "3.1.4"),
+            self._pkg("minimatch", "5.1.0", [_vuln("G-2")], "5.1.8"),
+            self._pkg("xmldom", "0.8.1", [_vuln("G-3")], "0.8.15"),
+            self._pkg("xmldom", "0.9.1", [_vuln("G-4")], "0.9.12"),
+            self._pkg("requests", "0.9.1", [_vuln("G-5")], "0.9.2", eco="PyPI"),
+        ]
+        lines = {(line.name, line.line): line for line in triage.build_lines(packages)}
+        self.assertEqual(set(lines), {("minimatch", "3"), ("minimatch", "5"), ("xmldom", "0.8"),
+                                      ("xmldom", "0.9"), ("requests", "0")})
+        self.assertEqual(lines[("minimatch", "3")].versions, ["3.0.4", "3.0.5"])
+        self.assertEqual(lines[("xmldom", "0.8")].pin_range, ">=0.8.0 <0.8.15")
+
+    def test_tree_outcomes(self):
+        rows = {row["name"]: row for row in triage.triage([
+            self._pkg("evil", "1.0.0", [_vuln("MAL-1", kind="malware")]),
+            self._pkg("next", "14.0.0", [_vuln("G-n")], "14.2.25", direct=True),
+            self._pkg("nanoid", "3.3.6", [_vuln("G-q")], "3.3.8", via=["next", "vitest"]),
+            self._pkg("uuid", "8.3.2", [_vuln("G-u")], "11.1.1"),
+            self._pkg("tar", "6.2.1", [_vuln("G-t"), Finding("G-t2", None, "high", "", None, "vulnerability", True)],
+                      None),
+            self._pkg("vite", "5.0.0", [_vuln("G-v")], "6.4.4", dev=True),
+        ])}
+        self.assertEqual(rows["evil"]["outcome"], "remove")
+        self.assertEqual(rows["evil"]["suggest"]["decision"], "replace")
+        self.assertEqual(rows["next"]["outcome"], "upgrade")
+        self.assertEqual(rows["nanoid"]["outcome"], "pin")
+        self.assertEqual(rows["nanoid"]["pin"], ">=3.0.0 <3.3.8")
+        self.assertEqual(rows["nanoid"]["parents"], ["next", "vitest"])
+        self.assertEqual(rows["uuid"]["outcome"], "ask")
+        self.assertEqual(rows["uuid"]["steps"][-1]["text"], "fix only in 11.1.1, a new major")
+        self.assertEqual(rows["tar"]["outcome"], "ask")
+        self.assertIn("no fix for G-t2", rows["tar"]["steps"][-1]["text"])
+        self.assertEqual(rows["vite"]["suggest"]["reachable"], "no")
+        self.assertEqual(rows["vite"]["suggest"]["expires_days"], 180)
+
+    def test_answers_from_the_decision_path_finish_the_walk(self):
+        package = self._pkg("uuid", "8.3.2", [_vuln("G-u")], "11.1.1")
+        accept = {"ecosystem": "npm", "name": "uuid", "line": "8", "version": "8.3.2", "ids": ["G-u"],
+                  "decision": "accept", "path": ["malware:no", "fix:no", "reachable:no"]}
+        change = {**accept, "decision": "replace", "path": ["malware:no", "fix:no", "reachable:yes"]}
+        self.assertEqual(triage.triage([package], [accept])[0]["outcome"], "accept")
+        self.assertEqual(triage.triage([package], [change])[0]["outcome"], "change")
+
+    def test_pnpm_overrides_and_mermaid(self):
+        rows = triage.triage([
+            self._pkg("minimatch", "3.0.4", [_vuln("G-1")], "3.1.4", via=["a", "b"]),
+            self._pkg("minimatch", "5.1.0", [_vuln("G-2")], "5.1.8", via=["a", "b"]),
+        ])
+        self.assertEqual(triage.pnpm_overrides(rows), {
+            "minimatch@>=3.0.0 <3.1.4": "3.1.4",
+            "minimatch@>=5.0.0 <5.1.8": "5.1.8",
+        })
+        chart = triage.mermaid({"pin": 2})
+        self.assertIn('pin["Pin with a scoped override (2)"]', chart)
+        self.assertTrue(chart.startswith("flowchart TD"))
+
+    def test_conflicts(self):
+        packages = [
+            self._pkg("nanoid", "3.3.6", [_vuln("G-q")], "3.3.8", via=["next"]),
+            self._pkg("next", "14.0.0", [_vuln("G-n")], "14.2.25", direct=True),
+        ]
+        decisions = [
+            {"ecosystem": "npm", "name": "nanoid", "line": "3", "version": "3.3.6", "ids": ["G-q"],
+             "decision": "accept"},
+            {"ecosystem": "npm", "name": "next", "line": "14", "version": "", "ids": ["G-n"], "decision": "upgrade"},
+        ]
+        found = triage.conflicts(triage.triage(packages, decisions))
+        self.assertIn("nanoid 3.x is accepted, but a fix in the same line exists (3.3.8)", found)
+        self.assertIn("nanoid 3.x is accepted, but it is covered by the upgrade of next", found)
+
+
+class DecisionTests(unittest.TestCase):
+    def _accept(self, **extra):
+        return {"ecosystem": "npm", "name": "lodash", "line": "4", "version": "4.17.20", "ids": ["GHSA-1"],
+                "decision": "accept", **extra}
+
+    def test_decisions_file_is_validated_and_the_first_format_still_loads(self):
+        for text, words in (
+            ("{", "not valid JSON"),
+            ("{}", "needs a decisions list"),
+            (json.dumps([{"ecosystem": "npm", "name": "x", "ids": ["G"], "decision": "ignore"}]), "one of"),
+            (json.dumps([{"ecosystem": "npm", "name": "x", "ids": ["G"], "decision": "accept",
+                          "expires": "31/01/2027"}]), "date"),
+            (json.dumps([{"ecosystem": "npm", "name": "x", "decision": "accept"}]), "advisory id is required"),
+        ):
+            with self.subTest(text=text):
+                with self.assertRaises(DecisionsError) as caught:
+                    parse_decisions(text, "supply-scan-decisions.json")
+                self.assertIn(words, str(caught.exception))
+        first = parse_decisions(json.dumps({"version": 1, "decisions": [
+            {"ecosystem": "npm", "name": "lodash", "version": "4.17.20", "id": "GHSA-1", "decision": "accept"},
+            {"ecosystem": "npm", "name": "lodash", "version": "4.17.20", "id": "GHSA-2", "decision": "accept"},
+        ]}))
+        self.assertEqual(first, [self._accept(ids=["GHSA-1", "GHSA-2"])])
+
+    def test_line_of(self):
+        self.assertEqual(decide.line_of("3.1.4", "npm"), "3")
+        self.assertEqual(decide.line_of("0.8.10", "npm"), "0.8")
+        self.assertEqual(decide.line_of("0.8.10", "PyPI"), "0")
+        self.assertEqual(decide.line_of("v1.2.3", "Go"), "1")
+
+    def test_statuses(self):
+        today = date(2027, 1, 1)
+        package = Package("npm", "lodash", "4.17.20", True, False, "package-lock.json")
+        finding = _vuln("GHSA-x", cve="CVE-2021-1", related=["GHSA-1"])
+        self.assertEqual(decide.match(package, finding, [self._accept()], today)["status"], "active")
+        self.assertEqual(decide.match(package, finding, [self._accept(expires="2026-12-31")], today)["status"],
+                         "expired")
+        self.assertEqual(decide.match(package, finding, [self._accept(expires="2027-01-01")], today)["status"],
+                         "active")
+        moved = Package("npm", "lodash", "4.17.21", True, False, "package-lock.json")
+        self.assertEqual(decide.match(moved, finding, [self._accept()], today)["status"], "stale-version")
+        self.assertEqual(decide.match(moved, finding, [self._accept(decision="override")], today)["status"],
+                         "active")
+        other = _vuln("GHSA-new")
+        self.assertEqual(decide.match(package, other, [self._accept()], today)["status"], "new-advisory")
+        self.assertIsNone(decide.match(Package("npm", "lodash", "3.0.0", True, False, "x"), finding,
+                                       [self._accept()], today))
+
+    def test_only_an_active_accept_stops_a_finding_failing(self):
+        package = Package("npm", "lodash", "4.17.20", True, False, "package-lock.json")
+        finding = _vuln("GHSA-1")
+        today = date(2027, 1, 1)
+        self.assertFalse(finding_fails(package, finding, False, None, [self._accept()], today))
+        self.assertTrue(finding_fails(package, finding, False, None, [self._accept(expires="2026-12-31")], today))
+        self.assertTrue(finding_fails(package, finding, False, None, [self._accept(decision="upgrade")], today))
+        self.assertTrue(finding_fails(package, _vuln("GHSA-new"), False, None, [self._accept()], today))
+        moved = Package("npm", "lodash", "4.17.21", True, False, "package-lock.json")
+        self.assertTrue(finding_fails(moved, finding, False, None, [self._accept()], today))
+        malware = _vuln("MAL-1", kind="malware")
+        self.assertTrue(finding_fails(package, malware, False, None, [self._accept(ids=["MAL-1"])], today))
+
+    def test_resolved_decisions_are_listed(self):
+        package = Package("npm", "lodash", "4.17.20", True, False, "package-lock.json", vulns=[_vuln("GHSA-1")])
+        gone = {"ecosystem": "npm", "name": "left-pad", "line": "1", "version": "1.0.0", "ids": ["G-9"],
+                "decision": "upgrade", "path": ["malware:no"]}
+        snapshot = Snapshot("t", None, None, [package], decisions=[self._accept(expires="2999-01-01"), gone])
+        text = render_markdown(snapshot)
+        self.assertIn("| left-pad 1.x | upgrade | malware:no | - | - | resolved |", text)
+        self.assertIn("| lodash 4.x | accept | not malware -> ", text)
+
+    def _tree(self, tmp, decisions=None):
+        tree = Path(tmp) / "tree"
+        tree.mkdir()
+        Path(tree, "package.json").write_text(json.dumps({"dependencies": {"left-pad": "1.2.3"}}), encoding="utf-8")
+        if decisions is not None:
+            Path(tree, "supply-scan-decisions.json").write_text(json.dumps({"decisions": decisions}), encoding="utf-8")
+        return tree
+
+    @staticmethod
+    def _plant(packages, cache=None, on_progress=None):
+        packages[0].vulns = [_vuln("GHSA-pad")]
+
+    def test_repo_decisions_file_changes_the_exit_code_until_it_expires(self):
+        accept = {"ecosystem": "npm", "name": "left-pad", "line": "1", "version": "1.2.3", "ids": ["GHSA-pad"],
+                  "decision": "accept", "owner": "sam", "expires": "2999-01-01"}
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = self._tree(tmp, [accept])
+            with patch("supply_scan.run.query_osv", self._plant):
+                report = run_scan(str(tree), use_cache=False)
+        self.assertEqual(report["exit_code"], 0)
+        self.assertEqual(report["decisions_source"], "supply-scan-decisions.json")
+        self.assertEqual(report["packages"][0]["vulns"][0]["decision"]["status"], "active")
+        self.assertEqual(report["triage"][0]["decision"]["status"], "active")
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = self._tree(tmp, [{**accept, "expires": "2000-01-01"}])
+            with patch("supply_scan.run.query_osv", self._plant):
+                report = run_scan(str(tree), use_cache=False)
+        self.assertEqual(report["exit_code"], 1)
+        self.assertEqual(report["triage"][0]["decision"]["status"], "expired")
+
+    def test_bad_repo_decisions_file_is_a_scan_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = self._tree(tmp)
+            Path(tree, "supply-scan-decisions.json").write_text("{", encoding="utf-8")
+            with patch("supply_scan.run.query_osv", self._plant):
+                code, body = scan_response({"target": str(tree)})
+        self.assertEqual(code, 400)
+        self.assertIn("supply-scan-decisions.json is not valid JSON", body["error"])
+
+    def test_cli_decisions_flag_overrides_the_repo_file(self):
+        accept = {"ecosystem": "npm", "name": "left-pad", "line": "1", "ids": ["GHSA-pad"], "decision": "accept"}
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = self._tree(tmp)
+            good = Path(tmp, "good.json")
+            good.write_text(json.dumps([accept]), encoding="utf-8")
+            bad = Path(tmp, "bad.json")
+            bad.write_text(json.dumps([{**accept, "decision": "maybe"}]), encoding="utf-8")
+            out = Path(tmp, "report.json")
+            err = StringIO()
+            with patch("supply_scan.run.query_osv", self._plant), redirect_stdout(StringIO()), redirect_stderr(err):
+                plain = main([str(tree), "--json", str(out), "--no-cache", "--no-progress"])
+                accepted = main([str(tree), "--json", str(out), "--no-cache", "--no-progress", "--decisions", str(good)])
+                broken = main([str(tree), "--json", str(out), "--no-cache", "--no-progress", "--decisions", str(bad)])
+                missing = main([str(tree), "--json", str(out), "--no-cache", "--no-progress",
+                                "--decisions", str(Path(tmp, "nope.json"))])
+        self.assertEqual(plain, 1)
+        self.assertEqual(accepted, 0)
+        self.assertEqual(broken, 2)
+        self.assertEqual(missing, 2)
+        self.assertIn("decision must be one of", err.getvalue())
+
+    def test_save_to_folder_merges_with_the_file_on_disk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = self._tree(tmp, [self._accept()])
+            # someone else adds a decision after the scan
+            on_disk = json.loads(Path(tree, "supply-scan-decisions.json").read_text(encoding="utf-8"))
+            on_disk["decisions"].append({"ecosystem": "npm", "name": "react", "line": "18", "ids": ["G-r"],
+                                         "decision": "upgrade"})
+            Path(tree, "supply-scan-decisions.json").write_text(json.dumps(on_disk), encoding="utf-8")
+            code, body = decisions_save_response({
+                "folder": str(tree), "ecosystem": "npm", "name": "left-pad", "line": "1", "version": "1.2.3",
+                "ids": ["GHSA-pad"], "decision": "override", "target": "1.2.4", "path": ["malware:no"],
+            })
+            written = parse_decisions(Path(tree, "supply-scan-decisions.json").read_text(encoding="utf-8"))
+            removed, _body = decisions_save_response({
+                "folder": str(tree), "ecosystem": "npm", "name": "react", "line": "18", "ids": ["G-r"],
+                "decision": None,
+            })
+            after = parse_decisions(Path(tree, "supply-scan-decisions.json").read_text(encoding="utf-8"))
+            remote, remote_body = decisions_save_response({
+                "folder": "https://github.com/a/b.git", "ecosystem": "npm", "name": "x", "ids": ["G"],
+                "decision": "accept",
+            })
+        self.assertEqual(code, 200)
+        self.assertEqual(sorted(entry["name"] for entry in written), ["left-pad", "lodash", "react"])
+        self.assertEqual(next(entry for entry in written if entry["name"] == "left-pad")["target"], "1.2.4")
+        self.assertEqual(removed, 200)
+        self.assertEqual(sorted(entry["name"] for entry in after), ["left-pad", "lodash"])
+        self.assertEqual(remote, 400)
+        self.assertIn("Export", remote_body["error"])
+
+    def test_triage_endpoint_recomputes_with_new_decisions(self):
+        accept = {"ecosystem": "npm", "name": "left-pad", "line": "1", "version": "1.2.3", "ids": ["GHSA-pad"],
+                  "decision": "accept"}
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = self._tree(tmp)
+            with patch("supply_scan.run.query_osv", self._plant):
+                report = run_scan(str(tree), use_cache=False)
+            self.assertEqual(report["exit_code"], 1)
+            code, body = triage_response({"report": report, "decisions": [accept]})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["exit_code"], 0)
+        self.assertTrue(body["writable"])
+        self.assertEqual(body["triage"][0]["decision"]["status"], "active")
+
+    def test_reports_show_decisions(self):
+        packages = [
+            Package("npm", "lodash", "4.17.20", True, False, "package-lock.json", vulns=[_vuln("GHSA-1")]),
+            Package("npm", "react", "18.0.0", True, False, "package-lock.json", vulns=[_vuln("GHSA-2")]),
+            Package("npm", "vue", "3.0.0", True, False, "package-lock.json", vulns=[_vuln("GHSA-3")]),
+        ]
+        chosen = [
+            self._accept(owner="sam", expires="2999-01-01", note="not reachable"),
+            {"ecosystem": "npm", "name": "react", "line": "18", "ids": ["GHSA-2"], "decision": "upgrade",
+             "target": "18.3.1", "owner": "kim"},
+            {"ecosystem": "npm", "name": "vue", "line": "3", "ids": ["GHSA-3"], "decision": "accept",
+             "expires": "2000-01-01"},
+        ]
+        snapshot = Snapshot("t", None, None, packages, decisions=chosen, decisions_source="supply-scan-decisions.json")
+        text = render_text(snapshot)
+        self.assertIn("decision: accepted until 2999-01-01 (sam)", text)
+        self.assertIn("decision: upgrade to 18.3.1 planned (kim)", text)
+        self.assertIn("decision: accept expired 2000-01-01", text)
+        markdown = render_markdown(snapshot)
+        self.assertIn("only an active accept stops a finding failing", markdown)
+        self.assertIn("## Decisions", markdown)
+        self.assertIn("| sam | 2999-01-01 | active | not reachable |", markdown)
+        self.assertIn("| vue 3.x | accept |", markdown)
+        self.assertIn("| - | 2000-01-01 | expired |", markdown)
+        self.assertIn("| react 18.x | upgrade to 18.3.1 |", markdown)
+        self.assertIn("### Already decided", markdown)
+        self.assertEqual(exit_code(packages, False, decisions=chosen), 1)
+        again = snapshot_from_report(json.loads(render_json(snapshot)))
+        self.assertEqual([entry["name"] for entry in again.decisions], ["lodash", "react", "vue"])
+        self.assertEqual(again.decisions_source, "supply-scan-decisions.json")
+
+    def test_folder_scan_keeps_the_decisions_file(self):
+        accept = {"ecosystem": "npm", "name": "left-pad", "line": "1", "ids": ["GHSA-pad"], "decision": "accept"}
+        files = [
+            {"path": "package.json", "text": json.dumps({"dependencies": {"left-pad": "1.2.3"}})},
+            {"path": "supply-scan-decisions.json", "text": json.dumps([accept])},
+            {"path": "nested/supply-scan-decisions.json", "text": "{"},
+        ]
+        with patch("supply_scan.run.query_osv", self._plant):
+            code, body = scan_response({"files": files, "target": "picked"})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["exit_code"], 0)
 
 
 if __name__ == "__main__":
