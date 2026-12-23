@@ -123,6 +123,105 @@ class Package:
     vulns: list = field(default_factory=list)
     recommend: str | None = None
     alias: str | None = None
+    # Direct dependencies whose tree reaches this package, and one shortest chain of
+    # names from one of them down to this package's parent. None: no graph was read.
+    via: list[str] | None = None
+    path: list[str] | None = None
+
+
+def _root_starts(edges: dict, roots: list, labels: dict, transparent) -> list:
+    """The roots, with each transparent one replaced by its children."""
+    starts: list = []
+    seen: set = set()
+    stack = list(roots)
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        if node in transparent:
+            stack.extend(edges.get(node, ()))
+            continue
+        if labels.get(node):
+            starts.append(node)
+    return starts
+
+
+def _trace_roots(
+    edges: dict,
+    roots: list,
+    labels: dict,
+    transparent: set | frozenset = frozenset(),
+) -> tuple[dict, dict]:
+    """Which roots reach each node, and one shortest chain of names to it.
+
+    A transparent root (a workspace or project entry) is not a dependency itself:
+    its children stand in for it. A root does not count as reaching itself, so a
+    direct package lists only the other direct dependencies that also pull it in.
+    """
+    starts = _root_starts(edges, roots, labels, transparent)
+    via: dict = {}
+    paths: dict = {}
+    for root in starts:
+        root_name = labels[root]
+        reached = {root}
+        level = [(root, (root_name,))]
+        while level:
+            nxt_level = []
+            for node, chain in level:
+                for child in edges.get(node, ()):
+                    if child in reached or child in transparent:
+                        continue
+                    reached.add(child)
+                    via.setdefault(child, set()).add(root_name)
+                    best = paths.get(child)
+                    if best is None or len(chain) < len(best):
+                        paths[child] = chain
+                    nxt_level.append((child, chain + (labels.get(child) or "?",)))
+            level = nxt_level
+    return via, paths
+
+
+def _trace_without_peers(
+    edges: dict,
+    peer_edges: dict,
+    roots: list,
+    labels: dict,
+    transparent: set | frozenset = frozenset(),
+) -> tuple[dict, dict]:
+    """_trace_roots, ignoring peer edges unless nothing else reaches a package.
+
+    A peer is resolved from the project, not brought in by the package that names
+    it: next-auth lists next as a peer, but the app is what installs next. A peer
+    that only a peer edge reaches (pnpm's autoInstallPeers) keeps that edge.
+    """
+    via, paths = _trace_roots(edges, roots, labels, transparent)
+    if not any(peer_edges.values()):
+        return via, paths
+    starts = set(_root_starts(edges, roots, labels, transparent))
+    graph = {node: list(targets) for node, targets in edges.items()}
+    promoted: set = set()
+    while True:
+        reached = set(via) | starts
+        added = False
+        for parent, children in peer_edges.items():
+            if parent not in reached:
+                continue
+            for child in children:
+                if child in reached or child in transparent or (parent, child) in promoted:
+                    continue
+                promoted.add((parent, child))
+                graph.setdefault(parent, []).append(child)
+                added = True
+        if not added:
+            return via, paths
+        via, paths = _trace_roots(graph, roots, labels, transparent)
+
+
+def _apply_trace(package: "Package", node, via: dict, paths: dict) -> None:
+    package.via = sorted(via.get(node, ()))
+    chain = paths.get(node)
+    package.path = list(chain) if chain else None
 
 
 def pypi_name(name: str) -> str:
@@ -279,6 +378,7 @@ def _npm_lock_v2(packages: dict, manifest: str) -> list[Package]:
 
     prod_paths = _npm_walk(packages, prod_seeds, set())
     dev_paths = _npm_walk(packages, dev_seeds, prod_paths)
+    via, chains = _npm_graph(packages)
 
     found: list[Package] = []
     for key, meta in packages.items():
@@ -301,8 +401,37 @@ def _npm_lock_v2(packages: dict, manifest: str) -> list[Package]:
         else:
             dev = False
         direct = name in direct_prod or name in direct_dev
-        found.append(Package("npm", name, str(version), direct, dev, manifest))
+        package = Package("npm", name, str(version), direct, dev, manifest)
+        _apply_trace(package, key, via, chains)
+        found.append(package)
     return found
+
+
+def _npm_graph(packages: dict) -> tuple[dict, dict]:
+    """Edges between installed entries, rooted at the project and workspace entries."""
+    edges: dict[str, list[str]] = {}
+    peer_edges: dict[str, list[str]] = {}
+    labels: dict[str, str] = {}
+    projects: set[str] = set()
+    for key, meta in packages.items():
+        if not isinstance(key, str) or not isinstance(meta, dict) or meta.get("link"):
+            continue
+        project = _npm_project_entry(key)
+        fields = _NPM_PROD_FIELDS + ("devDependencies",) if project else ("dependencies", "optionalDependencies")
+        edges[key] = [
+            resolved for dep_name in _npm_dep_names(meta, fields)
+            if (resolved := _npm_resolve(packages, key, dep_name))
+        ]
+        if not project:
+            peer_edges[key] = [
+                resolved for dep_name in _npm_dep_names(meta, ("peerDependencies",))
+                if (resolved := _npm_resolve(packages, key, dep_name))
+            ]
+        if project:
+            projects.add(key)
+        else:
+            labels[key] = str(meta.get("name") or key.split("node_modules/")[-1])
+    return _trace_without_peers(edges, peer_edges, sorted(projects), labels, projects)
 
 
 def _npm_lock_v1(data: dict, manifest: str) -> list[Package]:
@@ -563,6 +692,7 @@ def _parse_yarn_entries(text: str, berry: bool) -> list[dict]:
     current: dict | None = None
     entries: list[dict] = []
     in_deps = False
+    dep_field = ""
     in_metadata = False
 
     def finish() -> None:
@@ -588,6 +718,7 @@ def _parse_yarn_entries(text: str, berry: bool) -> list[dict]:
             current = {
                 "keys": _yarn_keys(header),
                 "deps": [],
+                "peers": set(),
                 "version": None,
                 "resolved": None,
                 "resolution": None,
@@ -601,6 +732,7 @@ def _parse_yarn_entries(text: str, berry: bool) -> list[dict]:
             field = stripped.split(":", 1)[0].strip().strip('"')
             if field in _YARN_EDGES and stripped.endswith(":"):
                 in_deps = True
+                dep_field = field
                 continue
             in_deps = False
             if stripped.startswith("version "):
@@ -625,6 +757,8 @@ def _parse_yarn_entries(text: str, berry: bool) -> list[dict]:
         if dep is None:
             raise ValueError("yarn.lock was not understood")
         current["deps"].append(dep)
+        if dep_field == "peerDependencies":
+            current["peers"].add(dep[0])
     finish()
     return entries
 
@@ -694,6 +828,23 @@ def parse_yarn_lock(text: str, package_jsons: list[str], manifest: str) -> list[
 
     prod_ids = _yarn_walk(seeds(prod), index, set())
     dev_ids = _yarn_walk(seeds(dev), index, prod_ids)
+    edges: dict[int, list[int]] = {}
+    peer_edges: dict[int, list[int]] = {}
+    labels: dict[int, str] = {}
+    workspaces: set[int] = set()
+    for entry in described:
+        targets, peers = [], []
+        for dep_name, dep_spec in entry["deps"]:
+            nxt = _yarn_lookup(index, dep_name, dep_spec)
+            if nxt is not None:
+                (peers if dep_name in entry["peers"] else targets).append(id(nxt))
+        edges[id(entry)] = targets
+        peer_edges[id(entry)] = peers
+        labels[id(entry)] = entry["name"]
+        if entry["reason"] == _YARN_REASONS["workspace"]:
+            workspaces.add(id(entry))
+    roots = [id(entry) for entry in seeds(prod) + seeds(dev)]
+    via, chains = _trace_without_peers(edges, peer_edges, roots, labels, workspaces)
     found: list[Package] = []
     for entry in described:
         requested = set(entry["requested"])
@@ -708,14 +859,16 @@ def parse_yarn_lock(text: str, package_jsons: list[str], manifest: str) -> list[
         else:
             is_dev = False
         if entry["reason"]:
-            found.append(_unchecked(
+            package = _unchecked(
                 "npm", entry["name"], entry["version"], is_dev, manifest, entry["reason"],
                 direct=direct, alias=entry["alias"],
-            ))
-            continue
-        found.append(Package(
-            "npm", entry["name"], entry["version"], direct, is_dev, manifest, alias=entry["alias"],
-        ))
+            )
+        else:
+            package = Package(
+                "npm", entry["name"], entry["version"], direct, is_dev, manifest, alias=entry["alias"],
+            )
+        _apply_trace(package, ident, via, chains)
+        found.append(package)
     return found
 
 
@@ -945,6 +1098,38 @@ def _pnpm_unrecognised(manifest: str) -> list[Package]:
     )]
 
 
+_PNPM_EDGE = re.compile(r"""^['"]?(?P<name>[^'"\s]+?)['"]?:\s*(?P<value>\S.*)$""")
+_PNPM_EDGE_FIELDS = ("dependencies:", "optionalDependencies:")
+_PNPM_ROOT_FIELDS = ("dependencies", "devDependencies", "optionalDependencies")
+
+
+def _pnpm_target(dep_name: str, value: str) -> str | None:
+    """The `name@version` node a dependency line points at.
+
+    Values carry a peer suffix `1.0.0(react@18.2.0)`, an alias `real@1.0.0`, or
+    a link to a workspace folder, which is not a package.
+    """
+    value = value.strip().strip("'\"").split("(", 1)[0].strip()
+    if not value or value.startswith(("link:", "file:")):
+        return None
+    value = value.removeprefix("npm:").lstrip("/")
+    if value.rfind("@") > 0:
+        return value
+    return f"{dep_name}@{value}"
+
+
+def _pnpm_reach(edges: dict[str, list[str]], roots: set[str]) -> set[str]:
+    reached: set[str] = set()
+    stack = list(roots)
+    while stack:
+        node = stack.pop()
+        if node in reached:
+            continue
+        reached.add(node)
+        stack.extend(edges.get(node, ()))
+    return reached
+
+
 def parse_pnpm_lock(text: str, manifest: str) -> list[Package]:
     section = None
     mode: str | None = None
@@ -955,6 +1140,15 @@ def parse_pnpm_lock(text: str, manifest: str) -> list[Package]:
     blocks: list[dict] = []
     version_major: int | None = None
     unrecognised = False
+    dep_name: str | None = None
+    root_prod: set[str] = set()
+    root_dev: set[str] = set()
+    versioned: set[str] = set()
+    edges: dict[str, list[tuple[str, str]]] = {}
+    peers: dict[str, set[str]] = {}
+    edge_node: str | None = None
+    edge_on = False
+    peer_on = False
 
     for line in text.splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
@@ -988,20 +1182,32 @@ def parse_pnpm_lock(text: str, manifest: str) -> list[Package]:
                 blocks.append(current)
                 current = None
             section = stripped[:-1]
-            if section in ("dependencies", "devDependencies"):
+            dep_name = None
+            edge_node = None
+            edge_on = False
+            if section in _PNPM_ROOT_FIELDS:
                 mode = "dev" if section.startswith("dev") else "prod"
                 mode_indent = 0
             else:
                 mode = None
             continue
-        if section == "packages":
+        if section in ("packages", "snapshots"):
+            # v6 lists each package's dependencies under `packages:`; v9 moved them to `snapshots:`.
             if indent == 2:
                 match = _PNPM_KEY.match(line)
+                edge_on = False
+                peer_on = False
                 if not match:
+                    edge_node = None
+                    if section == "snapshots":
+                        continue
                     unrecognised = True
                     if current:
                         blocks.append(current)
                         current = None
+                    continue
+                edge_node = f"{match.group('name')}@{match.group('version')}"
+                if section == "snapshots":
                     continue
                 if current:
                     blocks.append(current)
@@ -1011,24 +1217,45 @@ def parse_pnpm_lock(text: str, manifest: str) -> list[Package]:
                     "dev": False,
                 }
                 continue
-            if current and stripped == "dev: true":
+            if indent == 4:
+                edge_on = stripped in _PNPM_EDGE_FIELDS
+                peer_on = stripped == "peerDependencies:"
+            elif indent == 6 and edge_node and (edge_on or peer_on):
+                edge = _PNPM_EDGE.match(stripped)
+                if edge and peer_on:
+                    peers.setdefault(edge_node, set()).add(edge.group("name"))
+                elif edge:
+                    target = _pnpm_target(edge.group("name"), edge.group("value"))
+                    if target:
+                        edges.setdefault(edge_node, []).append((edge.group("name"), target))
+            if section == "packages" and current and stripped == "dev: true":
                 current["dev"] = True
             continue
-        if stripped in ("dependencies:", "devDependencies:") and section == "importers":
+        if section == "importers" and stripped.rstrip(":") in _PNPM_ROOT_FIELDS and stripped.endswith(":"):
             mode = "dev" if stripped.startswith("dev") else "prod"
             mode_indent = indent
+            dep_name = None
             continue
         if mode is not None and indent == mode_indent + 2 and stripped.endswith(":"):
             name = stripped[:-1].strip("'\"")
+            dep_name = None
             if name and " " not in name:
                 (dev if mode == "dev" else prod).add(name)
+                dep_name = name
             continue
         if mode is not None and indent == mode_indent + 2 and ":" in stripped:
             # lockfile v5 writes `name: version` here. v6 and v9 nest the version.
             unrecognised = True
             continue
+        if mode is not None and dep_name and indent == mode_indent + 4 and stripped.startswith("version:"):
+            target = _pnpm_target(dep_name, stripped.split(":", 1)[1])
+            if target:
+                (root_dev if mode == "dev" else root_prod).add(target)
+                versioned.add(dep_name)
+            continue
         if mode is not None and indent <= mode_indent:
             mode = None
+            dep_name = None
 
     if current:
         blocks.append(current)
@@ -1036,16 +1263,48 @@ def parse_pnpm_lock(text: str, manifest: str) -> list[Package]:
     if unrecognised or version_major not in _PNPM_KNOWN_MAJORS:
         return _pnpm_unrecognised(manifest)
 
+    have_graph = bool(root_prod or root_dev)
+    every = {node: [target for _name, target in targets] for node, targets in edges.items()}
+    prod_reach = _pnpm_reach(every, root_prod)
+    dev_reach = _pnpm_reach(every, root_dev)
+    if have_graph:
+        plain = {
+            node: [target for name, target in targets if name not in peers.get(node, ())]
+            for node, targets in edges.items()
+        }
+        peer_only = {
+            node: [target for name, target in targets if name in peers.get(node, ())]
+            for node, targets in edges.items()
+        }
+        labels = {node: node.rsplit("@", 1)[0] for node in set(every) | root_prod | root_dev}
+        for targets in every.values():
+            for node in targets:
+                labels.setdefault(node, node.rsplit("@", 1)[0])
+        via, chains = _trace_without_peers(plain, peer_only, sorted(root_prod | root_dev), labels)
+
     found: list[Package] = []
     for block in blocks:
         name = block["name"]
-        if name in prod:
-            direct, is_dev = True, False
-        elif name in dev:
-            direct, is_dev = True, True
+        key = f"{name}@{block['version']}"
+        loose = name not in versioned
+        if key in root_prod or (loose and name in prod):
+            direct = True
+        elif key in root_dev or (loose and name in dev):
+            direct = True
         else:
-            direct, is_dev = False, bool(block["dev"])
-        found.append(Package("npm", name, block["version"], direct, is_dev, manifest))
+            direct = False
+        if have_graph and (key in prod_reach or key in dev_reach):
+            is_dev = key not in prod_reach
+        elif loose and name in prod:
+            is_dev = False
+        elif loose and name in dev:
+            is_dev = True
+        else:
+            is_dev = bool(block["dev"])
+        package = Package("npm", name, block["version"], direct, is_dev, manifest)
+        if have_graph:
+            _apply_trace(package, key, via, chains)
+        found.append(package)
     return found
 
 
@@ -2307,6 +2566,10 @@ def dedupe(packages: list[Package]) -> list[Package]:
             previous.manifest = pkg.manifest
         if previous.dev and not pkg.dev:
             previous.dev = False
+        if pkg.via is not None:
+            previous.via = sorted(set(previous.via or ()) | set(pkg.via))
+        if pkg.path and (not previous.path or len(pkg.path) < len(previous.path)):
+            previous.path = list(pkg.path)
         if pkg.alias:
             if not previous.alias:
                 previous.alias = pkg.alias

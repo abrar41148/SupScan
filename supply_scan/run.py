@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from supply_scan.acquire import AcquireError, is_git_url, normalize_target, open_workspace, short_acquire_error
 from supply_scan.cache import DiskCache, NullCache, default_cache_dir
+from supply_scan.decisions import DecisionsError, resolve_decisions
 from supply_scan.inventory import Package, dedupe, scan_tree
 from supply_scan.match import MatchError, query_osv
 from supply_scan.report import Snapshot, exit_code, render_json, worst_exit_code
@@ -30,6 +31,8 @@ class _TargetInventory:
     cloned: bool
     packages: list[Package]
     error: str | None = None
+    decisions: list[dict] = field(default_factory=list)
+    decisions_source: str | None = None
 
 
 def _osv_key(package: Package) -> tuple[str, str, str] | None:
@@ -49,6 +52,7 @@ def _inventory_target(
     on_progress=None,
     target_index: int = 0,
     target_total: int = 1,
+    decisions_file: Path | None = None,
 ) -> _TargetInventory:
     target = normalize_target(spec.target)
     branch = spec.branch
@@ -72,14 +76,17 @@ def _inventory_target(
             else:
                 packages = dedupe(scan_tree(workspace.path))
             packages.sort(key=lambda package: (package.manifest, package.name, package.version or ""))
+            chosen, source = resolve_decisions(workspace.path, decisions_file)
             return _TargetInventory(
                 target=workspace.target,
                 commit=workspace.commit,
                 branch=workspace.branch,
                 cloned=workspace.cloned,
                 packages=packages,
+                decisions=chosen,
+                decisions_source=source,
             )
-    except AcquireError as exc:
+    except (AcquireError, DecisionsError) as exc:
         return _TargetInventory(
             target=target,
             commit=None,
@@ -97,8 +104,12 @@ def collect(
     git_token: str | None = None,
     use_cache: bool = True,
     on_progress=None,
+    decisions_file: Path | None = None,
 ):
-    """Run a scan. Returns the snapshot, its packages, and whether a clone was made."""
+    """Run a scan. Returns the snapshot, its packages, and whether a clone was made.
+
+    Raises DecisionsError when the decisions file is there but cannot be used.
+    """
     cache = DiskCache(default_cache_dir()) if use_cache else NullCache()
     if on_progress is not None and is_git_url(normalize_target(target)):
         on_progress({
@@ -111,6 +122,7 @@ def collect(
     with open_workspace(target, branch, git_token) as workspace:
         packages = dedupe(scan_tree(workspace.path, on_progress) if on_progress else scan_tree(workspace.path))
         packages.sort(key=lambda package: (package.manifest, package.name, package.version or ""))
+        chosen, source = resolve_decisions(workspace.path, decisions_file)
         if on_progress is None:
             query_osv(packages, cache=cache)
         else:
@@ -120,6 +132,8 @@ def collect(
             commit=workspace.commit,
             branch=workspace.branch,
             packages=packages,
+            decisions=chosen,
+            decisions_source=source,
         )
         cloned = workspace.cloned
     return snapshot, packages, cloned
@@ -132,6 +146,7 @@ def run_batch(
     use_cache: bool = True,
     on_progress=None,
     fail_on: str | None = None,
+    decisions_file: Path | None = None,
 ) -> tuple[int, list[dict], list[Snapshot]]:
     """Scan up to four targets with one shared OSV pass."""
     if not targets:
@@ -147,6 +162,7 @@ def run_batch(
             on_progress=on_progress,
             target_index=index,
             target_total=total,
+            decisions_file=decisions_file,
         ))
 
     osv_error: str | None = None
@@ -210,6 +226,8 @@ def run_batch(
                 commit=inventory.commit,
                 branch=inventory.branch,
                 packages=inventory.packages,
+                decisions=inventory.decisions,
+                decisions_source=inventory.decisions_source,
             )
             code = 2
         else:
@@ -218,10 +236,12 @@ def run_batch(
                 commit=inventory.commit,
                 branch=inventory.branch,
                 packages=inventory.packages,
+                decisions=inventory.decisions,
+                decisions_source=inventory.decisions_source,
             )
-            code = exit_code(inventory.packages, strict, fail_on)
+            code = exit_code(inventory.packages, strict, fail_on, inventory.decisions)
         snapshots.append(snapshot)
-        report = json.loads(render_json(snapshot))
+        report = json.loads(render_json(snapshot, strict, fail_on))
         report["exit_code"] = code
         if inventory.error:
             raw = inventory.error
@@ -250,8 +270,8 @@ def run_scan(
         use_cache=use_cache,
         on_progress=on_progress,
     )
-    report = json.loads(render_json(snapshot))
-    report["exit_code"] = exit_code(packages, strict)
+    report = json.loads(render_json(snapshot, strict))
+    report["exit_code"] = exit_code(packages, strict, decisions=snapshot.decisions)
     return report
 
 
@@ -267,6 +287,7 @@ def run_tree(
     """Scan a directory that is already on disk. The caller owns that directory."""
     packages = dedupe(scan_tree(Path(root), on_progress) if on_progress else scan_tree(Path(root)))
     packages.sort(key=lambda package: (package.manifest, package.name, package.version or ""))
+    chosen, source = resolve_decisions(Path(root))
     cache = DiskCache(default_cache_dir()) if use_cache else NullCache()
     if on_progress is None:
         query_osv(packages, cache=cache)
@@ -277,7 +298,9 @@ def run_tree(
         commit=commit,
         branch=branch,
         packages=packages,
+        decisions=chosen,
+        decisions_source=source,
     )
-    report = json.loads(render_json(snapshot))
-    report["exit_code"] = exit_code(packages, strict)
+    report = json.loads(render_json(snapshot, strict))
+    report["exit_code"] = exit_code(packages, strict, decisions=chosen)
     return report
