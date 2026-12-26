@@ -1,38 +1,53 @@
-## Setup
+# supply-scan
 
-- Python 3.11 or newer. `pyproject.toml` declares no third-party packages.
-- Git is required only when the target is a remote URL.
+Zero-dependency Python 3.11+ dependency vulnerability scanner, lockfile graph tracer, and major-line triage advisor backed by [OSV](https://osv.dev).
 
-From the parent directory:
+## What it does
 
-```
-python -m supply_scan <git-url-or-local-path>
-python -m supply_scan <git-url-or-local-path> --html
-python -m supply_scan <git-url-or-local-path> --strict
-python -m supply_scan <git-url-or-local-path> --markdown
-python -m supply_scan <git-url-or-local-path> --no-cache
-```
+- **Reads lockfiles without installing anything** across npm, pnpm, yarn, Bun, PyPI (requirements, uv, Poetry, Pipenv, PDM, pylock), Go, Cargo, Maven/Gradle, RubyGems, Composer, Dart/Pub, NuGet, Elixir, Haskell, Conan, and R.
+- **Traces where transitive packages come from (`via` / `path`)** for npm (v2/v3), pnpm (v6/v9), and yarn lockfiles, separating peer edges from direct dependency chains.
+- **Groups findings by major version line** (`minimatch 3.x`) and walks a 3-step decision tree into direct upgrades, scoped transitive pins (`minimatch@>=3.0.0 <3.1.4`), or reachability-based accepts.
+- **Tracks team decisions in git (`supply-scan-decisions.json`)** with expiry dates, version-drift checks, new-advisory detection, and conflict warnings.
+- **Pure Python standard library** — `pyproject.toml` declares zero third-party packages. Git is only needed for remote URL targets.
 
-The command writes `supply-scan-report.json` beside the current directory and prints the text report. `--html` also writes `supply-scan-report.html`. `--markdown` writes `supply-scan-report.md`: the verdict and rule, tables of the failing packages (direct first, versions merged, upgrade version, linked GHSA/CVE ids with the OSV summary), and a collapsed list of every advisory per failing package. It starts with "What to do": every failing package line (one package on one major version) sorted by a small decision tree into remove now, upgrade, a scoped pin, or "is the vulnerable code reachable?", with a pnpm overrides block and the tree as a Mermaid chart. With several targets it writes one file per target. Exit `0` means no failing finding. Exit `1` means a failing finding. Exit `2` means the target or the lookup could not be completed.
+## Install & Quick Start
 
-Pass/fail rule: any single finding at or above the threshold fails the run (there is no count). The threshold is `high` by default, `medium` with `--strict`, or whatever `--fail-on critical|high|medium|low|unknown|none` says. Malware advisories always fail. Dev-only dependencies are skipped unless `--strict`. Packages that could not be checked (no pinned version) are skipped, not failed. An active `accept` in `supply-scan-decisions.json` at the target root (or the file given with `--decisions`) stops the advisories it lists from failing: not expired, made for the version in use, and listing that advisory. Malware still fails. The scan only reads that file. Whether a fix exists, and decisions that are only saved on the page, do not change the exit code.
-
-Full command-line guide (options, exit codes, CI, batches): [docs/CLI.md](docs/CLI.md).
-
-The local page:
-
-```
-python -m supply_scan.serve
+```bash
+pip install .
 ```
 
-or `serve.bat`. It listens on `127.0.0.1` port `8765` unless `--port` is set, and opens `gui/index.html`.
+Then run from anywhere (or without installing via `python -m supply_scan`):
 
-Offline tests:
-
+```bash
+supply-scan <git-url-or-local-path>
+supply-scan <git-url-or-local-path> --markdown
+supply-scan <git-url-or-local-path> --html
+supply-scan <git-url-or-local-path> --strict
+supply-scan <git-url-or-local-path> --no-cache
 ```
+
+The command writes `supply-scan-report.json` beside the current directory and prints the text report. `--html` also writes `supply-scan-report.html`. `--markdown` writes `supply-scan-report.md`: the verdict and rule, a "What to do" decision-tree breakdown with a scoped `pnpm.overrides` block and Mermaid chart, failing package tables (direct first, versions merged, upgrade version, linked GHSA/CVE ids with OSV summaries), and collapsed advisory lists.
+
+Exit codes: `0` = no failing finding, `1` = at least one failing finding, `2` = target or lookup could not be completed.
+
+Pass/fail rule: any single finding at or above the threshold fails the run (`high` by default, `medium` with `--strict`, or `--fail-on critical|high|medium|low|unknown|none`). Malware advisories always fail. Dev-only dependencies are skipped unless `--strict`. Packages without a pinned version are listed as unchecked, not failed. An active `accept` in `supply-scan-decisions.json` at the target root (or `--decisions`) stops the listed advisories from failing (not expired, same version, not malware).
+
+Full command-line guide (options, exit codes, CI, batches, decisions): [docs/CLI.md](docs/CLI.md).
+
+## Local UI
+
+```bash
+supply-scan-serve
+```
+
+(or `python -m supply_scan.serve`, or `server.bat` on Windows). It listens on `127.0.0.1:8765` unless `--port` is set, and serves the local triage page (`supply_scan/gui/index.html`).
+
+## Offline Tests
+
+```bash
 python -m unittest tests.test_scan
 ```
 
 ## Limitations
 
-The scan reads versions that are already written in a lockfile or as a literal in the repo. It does not install packages, and a range without a lock stays unchecked. Vulnerability data comes from OSV. Answers are reused for 24 hours. The page is local only. For a local folder the page writes decisions straight into its `supply-scan-decisions.json`, merged with what is on disk; for other targets it keeps a draft until you export and commit it. Parent mapping ("via") covers npm, pnpm and yarn lockfiles; other ecosystems show no via information yet. A fuller list is in the technical report.
+The scan reads versions already written in a lockfile or literal manifest in the repository. It does not install packages, and a version range without a lock stays unchecked. Vulnerability data comes from OSV (cached for 24 hours by default). The local UI is bound to `127.0.0.1` only. Parent mapping (`via`) currently covers npm, pnpm, and yarn lockfiles.

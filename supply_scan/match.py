@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import sys
 import threading
@@ -129,11 +130,14 @@ def _matching_interval(
                 limit_kind = "last_affected"
                 limit_value = str(nxt["last_affected"])
                 index += 1
-        intro_order = _cmp(introduced, installed, ecosystem)
-        if intro_order is None:
-            return None, None
-        if intro_order > 0:
-            continue
+        if introduced == "0":
+            intro_order = -1
+        else:
+            intro_order = _cmp(introduced, installed, ecosystem)
+            if intro_order is None:
+                return None, None
+            if intro_order > 0:
+                continue
         if limit_kind is None:
             contained = True
             continue
@@ -170,7 +174,11 @@ def _affected_ranges(vuln: dict, ecosystem: str, name: str) -> list[list[dict]]:
             same = their_name == name
         if not same:
             continue
-        for item in affected.get("ranges") or []:
+        items = [item for item in affected.get("ranges") or [] if isinstance(item, dict)]
+        versioned = [item for item in items if str(item.get("type") or "").upper() != "GIT"]
+        # A GIT range is in commits. When the same entry also gives SEMVER or ECOSYSTEM
+        # ranges, those are the ones a released version can be compared with.
+        for item in versioned or items:
             ranges.append(item.get("events") or [])
     return ranges
 
@@ -271,7 +279,9 @@ def _finding(vuln: dict, package: Package) -> Finding | None:
             contained_any = True
             precise_fixes.append(_segment_fix(package.version or "", events, package.ecosystem))
     if events_list and not imprecise and not contained_any:
-        return None
+        # OSV already matched this package+version; never fail open if local
+        # range walking disagrees. Keep the finding as imprecise instead.
+        imprecise = True
     if imprecise:
         collected = []
         for events in events_list:
@@ -425,7 +435,7 @@ def _fetch_vuln(osv_id: str) -> dict:
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             return json.loads(response.read().decode())
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+    except (OSError, http.client.HTTPException, ValueError) as exc:
         raise MatchError(f"OSV advisory {osv_id} failed: {exc}") from exc
 
 
@@ -457,16 +467,11 @@ def hydrate(results: list[dict], fetch=None) -> list[dict]:
     return hydrated
 
 
-def _post_batch(chunk: list[Package]) -> list[dict]:
-    payload = {
-        "queries": [
-            {
-                "version": package.version,
-                "package": {"name": package.name, "ecosystem": package.ecosystem},
-            }
-            for package in chunk
-        ]
-    }
+_MAX_BATCH_PAGES = 20
+
+
+def _post_batch_queries(queries: list[dict]) -> list[dict]:
+    payload = {"queries": queries}
     request = urllib.request.Request(
         OSV_BATCH_URL,
         data=json.dumps(payload).encode(),
@@ -475,12 +480,41 @@ def _post_batch(chunk: list[Package]) -> list[dict]:
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
             body = json.loads(response.read().decode())
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+    except (OSError, http.client.HTTPException, ValueError) as exc:
         raise MatchError(f"OSV query failed: {exc}") from exc
     batch = body.get("results")
-    if not isinstance(batch, list) or len(batch) != len(chunk):
+    if not isinstance(batch, list) or len(batch) != len(queries):
         raise MatchError("OSV returned an unexpected batch")
     return batch
+
+
+def _post_batch(chunk: list[Package]) -> list[dict]:
+    base_queries = [
+        {
+            "version": package.version,
+            "package": {"name": package.name, "ecosystem": package.ecosystem},
+        }
+        for package in chunk
+    ]
+    batch = _post_batch_queries(base_queries)
+    merged: list[dict] = [{"vulns": list((item or {}).get("vulns") or [])} for item in batch]
+    pending = [
+        (index, str(item["next_page_token"]))
+        for index, item in enumerate(batch)
+        if isinstance(item, dict) and item.get("next_page_token")
+    ]
+    for _page in range(_MAX_BATCH_PAGES):
+        if not pending:
+            break
+        follow_queries = [{**base_queries[index], "page_token": token} for index, token in pending]
+        follow_batch = _post_batch_queries(follow_queries)
+        next_pending: list[tuple[int, str]] = []
+        for (index, _token), item in zip(pending, follow_batch):
+            merged[index]["vulns"].extend((item or {}).get("vulns") or [])
+            if isinstance(item, dict) and item.get("next_page_token"):
+                next_pending.append((index, str(item["next_page_token"])))
+        pending = next_pending
+    return merged
 
 
 def query_osv(

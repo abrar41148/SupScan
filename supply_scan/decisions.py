@@ -188,6 +188,10 @@ def render_decisions(entries: list[dict]) -> str:
 def load_decisions(path: Path) -> list[dict]:
     try:
         text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        raise DecisionsError(
+            f"{path.name} is not UTF-8 text. Save it as UTF-8 (PowerShell: Set-Content -Encoding utf8)."
+        ) from None
     except OSError as exc:
         raise DecisionsError(f"Could not read decisions file {path}: {exc.strerror or exc}") from None
     return parse_decisions(text, str(path.name if path.name == DECISIONS_FILE else path))

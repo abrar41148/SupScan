@@ -265,8 +265,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install supply-scan
+        run: pip install --no-build-isolation --no-deps git+https://github.com/abrar41148/supply-scan.git@v0.1.0
       - name: Scan dependencies
-        run: python -m supply_scan . --fail-on high --markdown supply-scan-report.md
+        run: supply-scan . --fail-on high --markdown supply-scan-report.md
       - name: Keep the reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -277,7 +279,7 @@ jobs:
             supply-scan-report.json
 ```
 
-The step fails the job when a finding breaks the rule (exit `1`) or the scan could not run (exit `2`). The reports are uploaded even when it fails. This assumes the tool is available in the repo being scanned, for example vendored or installed with `pip install` from a checkout of supply-scan.
+The step fails the job when a finding breaks the rule (exit `1`) or the scan could not run (exit `2`). The reports are uploaded even when it fails.
 
 ## Environment variables
 

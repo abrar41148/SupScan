@@ -40,9 +40,10 @@ from supply_scan.decisions import (
 from supply_scan.match import MatchError
 from supply_scan.prefs import read_prefs, update_prefs
 from supply_scan.run import MAX_BATCH_TARGETS, TargetSpec, run_batch, run_scan, run_tree
+from supply_scan.safepath import contained_path, safe_parts
 from supply_scan.scans import delete_scan, list_scans, load_scan, save_scan, set_pinned
 
-PAGE = Path(__file__).resolve().parent.parent / "gui" / "index.html"
+PAGE = Path(__file__).resolve().parent / "gui" / "index.html"
 GUI_DIR = PAGE.parent
 
 
@@ -257,17 +258,25 @@ def _manifest_path(value: object) -> Path | None:
     """A relative lockfile path. Anything that could leave the temp folder is dropped."""
     if not isinstance(value, str):
         return None
-    text = value.replace("\\", "/").strip()
-    if not text or text.startswith("/"):
-        return None
-    parts = [part for part in text.split("/") if part]
-    if not parts or any(part in (".", "..") for part in parts):
+    parts = safe_parts(value, windows=True)
+    if parts is None:
         return None
     if parts == [DECISIONS_FILE]:
         return Path(DECISIONS_FILE)
     if not is_scan_manifest_relpath("/".join(parts)):
         return None
     return Path(*parts)
+
+
+_NETWORK_PATH_ERROR = "Network paths can't be scanned from the page. Use the command line."
+
+
+def _network_path(target: str) -> bool:
+    """A UNC, //host or device path. Opening one can send the Windows login to that host."""
+    text = target.strip()
+    if len(text) > 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1].strip()
+    return text.replace("\\", "/").startswith("//")
 
 
 def _picked_label(value: object) -> str:
@@ -324,7 +333,9 @@ def _picked_folder(payload: dict, on_progress=None) -> tuple[int, dict]:
             written += 1
             if total > _MAX_FOLDER_BYTES or written > _MAX_MANIFESTS:
                 return 400, {"error": "That folder is too large to scan."}
-            dest = root / relative
+            dest = contained_path(root, list(relative.parts))
+            if dest is None:
+                return 400, {"error": "That folder could not be read."}
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(raw)
         try:
@@ -358,6 +369,8 @@ def _parse_target_specs(payload: dict) -> tuple[list[TargetSpec] | None, str | N
         target = item.get("target")
         if not isinstance(target, str) or not target.strip():
             return None, "Each target needs a git URL or local directory."
+        if _network_path(target):
+            return None, _NETWORK_PATH_ERROR
         branch = item.get("branch")
         if isinstance(branch, str) and branch.strip():
             branch = branch.strip()
@@ -409,6 +422,8 @@ def scan_response(payload: dict, on_progress=None) -> tuple[int, dict]:
     target = target.strip() if isinstance(target, str) else ""
     if not target:
         return 400, {"error": "Enter a git URL or a local directory."}
+    if _network_path(target):
+        return 400, {"error": _NETWORK_PATH_ERROR}
     branch = payload.get("branch")
     if not isinstance(branch, str) or not branch.strip():
         branch = None
@@ -435,8 +450,42 @@ def scan_response(payload: dict, on_progress=None) -> tuple[int, dict]:
         return 400, {"error": str(exc)}
 
 
+def _local_hosts(port: int) -> set[str]:
+    return {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+
+def request_allowed(method: str, headers, port: int) -> tuple[int, str] | None:
+    """None when the request comes from this page. Otherwise the status and message to send.
+
+    Host stops DNS rebinding. Origin and a JSON content type stop other sites
+    from posting: a cross-site JSON post needs a CORS preflight, which this
+    server never grants.
+    """
+    hosts = _local_hosts(port)
+    if (headers.get("Host") or "").strip().lower() not in hosts:
+        return 403, "This page only answers on 127.0.0.1."
+    if method != "POST":
+        return None
+    origin = headers.get("Origin")
+    if origin is not None and origin.strip().lower() not in {f"http://{host}" for host in hosts}:
+        return 403, "This page only answers its own requests."
+    content_type = (headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+    if content_type != "application/json":
+        return 415, "Send the request as JSON."
+    return None
+
+
 class Handler(BaseHTTPRequestHandler):
+    def _security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+
     def do_GET(self) -> None:
+        refused = request_allowed("GET", self.headers, self.server.server_address[1])
+        if refused:
+            self._send(refused[0], {"error": refused[1]})
+            return
         path = self.path.split("?", 1)[0]
         if path == "/triage/tree":
             self._send(200, {"tree": TREE, "outcomes": OUTCOMES, "change_kinds": CHANGE_KINDS})
@@ -477,10 +526,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache)
+        self._security_headers()
         self.end_headers()
         self.wfile.write(body)
 
     def do_POST(self) -> None:
+        refused = request_allowed("POST", self.headers, self.server.server_address[1])
+        if refused:
+            self.close_connection = True
+            self._send(refused[0], {"error": refused[1]})
+            return
         path = self.path.split("?", 1)[0]
         if path not in (
             "/scan", "/scan/batch", "/decisions", "/decisions/export", "/decisions/save", "/triage",
@@ -568,6 +623,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Transfer-Encoding", "chunked")
         self.send_header("Connection", "close")
+        self._security_headers()
         self.end_headers()
         try:
             self.wfile.flush()
@@ -605,10 +661,10 @@ class Handler(BaseHTTPRequestHandler):
             send_tail()
             return
         if status != 200:
-            failed = {"event": "result", "ok": False, "error": body.get("error") or "The scan failed."}
+            result = {"event": "result", "ok": False, "error": body.get("error") or "The scan failed."}
             if body.get("error_detail"):
-                failed["error_detail"] = body["error_detail"]
-            send(failed)
+                result["error_detail"] = body["error_detail"]
+            send(result)
             send_tail()
             return
         if "reports" in body:
@@ -659,6 +715,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        self._security_headers()
         self.end_headers()
         self.wfile.write(raw)
 

@@ -26,7 +26,16 @@ from supply_scan.acquire import (
     parse_remote_heads,
     sanitize_git_url,
 )
-from supply_scan.inventory import Package, dedupe, is_scan_manifest_relpath, scan_tree
+from supply_scan.inventory import (
+    Package,
+    dedupe,
+    is_scan_manifest_relpath,
+    parse_package_lock,
+    parse_pnpm_lock,
+    parse_poetry_lock,
+    scan_tree,
+)
+from supply_scan.safepath import contained_path, safe_parts
 from supply_scan.cache import DiskCache, NullCache
 import supply_scan.match as match
 from supply_scan.match import Finding, annotate, cvss_v3_score, hydrate, query_osv, range_contains, version_tuple
@@ -2134,12 +2143,111 @@ class MatchTests(unittest.TestCase):
         self.assertTrue(range_contains("1.4.1", events))
         self.assertFalse(range_contains("1.4.2", events))
 
-    def test_local_range_can_drop_api_hit(self):
+    def test_local_range_disagreement_keeps_api_hit_imprecise(self):
         package = Package("npm", "lodash", "1.0.0", True, False, "package-lock.json")
         annotate([package], [{
             "vulns": [_advisory("4.17.21", events=[{"introduced": "0"}, {"fixed": "1"}])],
         }])
-        self.assertEqual(package.vulns, [])
+        self.assertEqual(len(package.vulns), 1)
+        self.assertFalse(package.vulns[0].precise)
+        self.assertIsNone(package.recommend)
+
+    def test_introduced_zero_matches_prereleases_and_go_pseudo_versions(self):
+        go_pkg = Package("Go", "golang.org/x/crypto", "v0.0.0-20190308221718-c2843e01d9a2", True, False, "go.mod")
+        go_vuln = {
+            "id": "GO-2020-0012",
+            "affected": [{
+                "package": {"ecosystem": "Go", "name": "golang.org/x/crypto"},
+                "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "0.0.0-20200220183623-bac4c82f6975"}]}],
+            }],
+        }
+        npm_pkg = Package("npm", "minimist", "0.0.0-alpha.1", True, False, "package-lock.json")
+        npm_vuln = {
+            "id": "GHSA-vh95-rmgr-6w4m",
+            "affected": [{
+                "package": {"ecosystem": "npm", "name": "minimist"},
+                "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "0.2.1"}]}],
+            }],
+        }
+        annotate([go_pkg, npm_pkg], [{"vulns": [go_vuln]}, {"vulns": [npm_vuln]}])
+        self.assertEqual(len(go_pkg.vulns), 1)
+        self.assertTrue(go_pkg.vulns[0].precise)
+        self.assertEqual(go_pkg.vulns[0].fixed_in, "0.0.0-20200220183623-bac4c82f6975")
+        self.assertEqual(len(npm_pkg.vulns), 1)
+        self.assertTrue(npm_pkg.vulns[0].precise)
+        self.assertEqual(npm_pkg.vulns[0].fixed_in, "0.2.1")
+
+    def test_git_range_does_not_spoil_the_version_range(self):
+        vuln = {
+            "id": "PYSEC-1",
+            "affected": [{
+                "package": {"ecosystem": "PyPI", "name": "demo"},
+                "ranges": [
+                    {"type": "GIT", "repo": "https://github.com/x/demo",
+                     "events": [{"introduced": "0"}, {"fixed": "a1b2c3d4e5f6"}]},
+                    {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "3.2.1"}]},
+                ],
+            }],
+        }
+        package = Package("PyPI", "demo", "3.0.0", True, False, "requirements.txt")
+        annotate([package], [{"vulns": [vuln]}])
+        self.assertEqual(len(package.vulns), 1)
+        self.assertEqual(package.vulns[0].fixed_in, "3.2.1")
+        self.assertTrue(package.vulns[0].precise)
+        self.assertEqual(package.recommend, "3.2.1")
+
+    def test_git_only_range_stays_imprecise(self):
+        vuln = {
+            "id": "PYSEC-2",
+            "affected": [{
+                "package": {"ecosystem": "PyPI", "name": "demo"},
+                "ranges": [
+                    {"type": "GIT", "repo": "https://github.com/x/demo",
+                     "events": [{"introduced": "0"}, {"fixed": "a1b2c3d4e5f6"}]},
+                ],
+            }],
+        }
+        package = Package("PyPI", "demo", "3.0.0", True, False, "requirements.txt")
+        annotate([package], [{"vulns": [vuln]}])
+        self.assertEqual(len(package.vulns), 1)
+        self.assertFalse(package.vulns[0].precise)
+        self.assertEqual(package.vulns[0].fixed_in, "a1b2c3d4e5f6")
+
+    def test_post_batch_follows_next_page_token(self):
+        seen_queries: list[list[dict]] = []
+        pages = [
+            {"results": [{"vulns": [{"id": "GHSA-1"}], "next_page_token": "tok-2"}, {"vulns": [{"id": "GHSA-b"}]}]},
+            {"results": [{"vulns": [{"id": "GHSA-2"}]}]},
+        ]
+
+        class _FakeResponse:
+            def __init__(self, payload: dict):
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+        def fake_urlopen(request, timeout=60):
+            body = json.loads(request.data.decode("utf-8"))
+            seen_queries.append(body["queries"])
+            return _FakeResponse(pages.pop(0))
+
+        chunk = [
+            Package("npm", "a", "1.0.0", True, False, "package-lock.json"),
+            Package("npm", "b", "2.0.0", True, False, "package-lock.json"),
+        ]
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            merged = match._post_batch(chunk)
+        self.assertEqual([v["id"] for v in merged[0]["vulns"]], ["GHSA-1", "GHSA-2"])
+        self.assertEqual([v["id"] for v in merged[1]["vulns"]], ["GHSA-b"])
+        self.assertEqual(len(seen_queries), 2)
+        self.assertEqual(seen_queries[1][0]["page_token"], "tok-2")
 
     def test_alias_records_group_to_one_finding(self):
         package = Package("npm", "lodash", "4.17.20", True, False, "package-lock.json")
@@ -2783,6 +2891,72 @@ com.google.guava:failureaccess:1.0.1=runtimeClasspath
             materialize_scan_manifests(clone_dir)
             self.assertTrue((clone_dir / "go.mod").exists())
             self.assertFalse((clone_dir / "readme.txt").exists())
+
+    def test_no_checkout_clone_fetches_the_root_decisions_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            origin = Path(tmp) / "origin"
+            origin.mkdir()
+            (origin / "go.mod").write_text(GO_MOD, encoding="utf-8")
+            (origin / "supply-scan-decisions.json").write_text(
+                json.dumps({"version": 1, "decisions": []}), encoding="utf-8",
+            )
+            (origin / "sub").mkdir()
+            (origin / "sub" / "supply-scan-decisions.json").write_text("{}", encoding="utf-8")
+            git_env = {
+                **os.environ,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_TERMINAL_PROMPT": "0",
+            }
+            subprocess.run(["git", "init"], cwd=origin, check=True, env=git_env)
+            subprocess.run(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", "add", "."], cwd=origin, check=True, env=git_env)
+            subprocess.run(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "init"], cwd=origin, check=True, env=git_env)
+            clone_dir = Path(tmp) / "clone"
+            subprocess.run(["git", "clone", "--no-checkout", str(origin), str(clone_dir)], check=True, env=git_env)
+            materialize_scan_manifests(clone_dir)
+            self.assertTrue((clone_dir / "supply-scan-decisions.json").exists())
+            self.assertFalse((clone_dir / "sub" / "supply-scan-decisions.json").exists())
+
+    def test_no_checkout_clone_fetches_gradle_scripts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            origin = Path(tmp) / "origin"
+            (origin / "app").mkdir(parents=True)
+            (origin / "app" / "build.gradle").write_text("plugins { id 'java' }\n", encoding="utf-8")
+            git_env = {
+                **os.environ,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_TERMINAL_PROMPT": "0",
+            }
+            subprocess.run(["git", "init"], cwd=origin, check=True, env=git_env)
+            subprocess.run(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", "add", "."], cwd=origin, check=True, env=git_env)
+            subprocess.run(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "init"], cwd=origin, check=True, env=git_env)
+            clone_dir = Path(tmp) / "clone"
+            subprocess.run(["git", "clone", "--no-checkout", str(origin), str(clone_dir)], check=True, env=git_env)
+            materialize_scan_manifests(clone_dir)
+            found = scan_tree(clone_dir)
+            self.assertTrue(any(pkg.unchecked_reason == "Gradle script, no lockfile" for pkg in found))
+
+    def test_no_checkout_clone_reads_non_ascii_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            origin = Path(tmp) / "origin"
+            (origin / "données").mkdir(parents=True)
+            (origin / "données" / "go.mod").write_text(GO_MOD, encoding="utf-8")
+            git_env = {
+                **os.environ,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_TERMINAL_PROMPT": "0",
+            }
+            subprocess.run(["git", "init"], cwd=origin, check=True, env=git_env)
+            subprocess.run(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", "add", "."], cwd=origin, check=True, env=git_env)
+            subprocess.run(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-m", "init"], cwd=origin, check=True, env=git_env)
+            clone_dir = Path(tmp) / "clone"
+            subprocess.run(["git", "clone", "--no-checkout", str(origin), str(clone_dir)], check=True, env=git_env)
+            materialize_scan_manifests(clone_dir)
+            self.assertTrue((clone_dir / "données" / "go.mod").exists())
+            found = scan_tree(clone_dir)
+            self.assertTrue(any(pkg.ecosystem == "Go" and pkg.manifest.endswith("go.mod") for pkg in found))
             found = scan_tree(clone_dir)
             self.assertEqual(found[0].ecosystem, "Go")
 
@@ -4455,6 +4629,520 @@ class DecisionTests(unittest.TestCase):
             code, body = scan_response({"files": files, "target": "picked"})
         self.assertEqual(code, 200)
         self.assertEqual(body["exit_code"], 0)
+
+
+class LocalServerGuardTests(unittest.TestCase):
+    def setUp(self):
+        from http.server import ThreadingHTTPServer
+        from supply_scan.serve import Handler
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.port = server.server_address[1]
+
+    def _call(self, path, method="GET", headers=None, body=None):
+        import urllib.error
+        import urllib.request
+
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", data=body, method=method, headers=headers or {},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, response.headers
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.headers
+
+    def test_page_is_served_with_frame_headers(self):
+        status, headers = self._call("/")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("X-Frame-Options"), "DENY")
+
+    def test_foreign_host_is_refused(self):
+        status, _headers = self._call("/scans", headers={"Host": f"evil.test:{self.port}"})
+        self.assertEqual(status, 403)
+
+    def test_plain_text_post_is_refused(self):
+        status, _headers = self._call("/prefs", method="POST", headers={"Content-Type": "text/plain"}, body=b"{}")
+        self.assertEqual(status, 415)
+
+    def test_foreign_origin_is_refused(self):
+        status, _headers = self._call(
+            "/prefs",
+            method="POST",
+            headers={"Content-Type": "application/json", "Origin": "http://evil.test"},
+            body=b"{}",
+        )
+        self.assertEqual(status, 403)
+
+    def test_own_origin_is_allowed(self):
+        with patch("supply_scan.serve.update_prefs", return_value={}):
+            status, _headers = self._call(
+                "/prefs",
+                method="POST",
+                headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.port}"},
+                body=b"{}",
+            )
+        self.assertEqual(status, 200)
+
+    def test_progress_stream_reports_the_error_result(self):
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as tmp:
+            body = json.dumps({"target": str(Path(tmp) / "missing"), "strict": False}).encode("utf-8")
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/scan",
+                data=body,
+                method="POST",
+                headers={"Content-Type": "application/json", "Accept": "application/x-ndjson"},
+            )
+            with urllib.request.urlopen(request, timeout=10) as response:
+                text = response.read().decode("utf-8")
+        lines = [json.loads(line) for line in text.splitlines() if line.strip()]
+        self.assertTrue(lines)
+        self.assertEqual(lines[-1]["event"], "result")
+        self.assertFalse(lines[-1]["ok"])
+        self.assertIn("Not a directory", lines[-1]["error"])
+
+
+class SafePathTests(unittest.TestCase):
+    def test_safe_parts_accepts_plain_relative_paths(self):
+        self.assertEqual(safe_parts("a/b/package.json", windows=True), ["a", "b", "package.json"])
+        self.assertEqual(safe_parts("a\\package.json", windows=True), ["a", "package.json"])
+
+    def test_safe_parts_rejects_paths_that_leave_the_folder(self):
+        bad = [
+            "C:../package.json", "D:x/package.json", "../package.json", "/abs/package.json",
+            "a/../package.json", "con/package.json", "a/nul.txt", "a./package.json", "a /package.json", "",
+        ]
+        for value in bad:
+            with self.subTest(value=value):
+                self.assertIsNone(safe_parts(value, windows=True))
+
+    def test_safe_parts_allows_colons_off_windows(self):
+        self.assertEqual(safe_parts("a:b/package.json", windows=False), ["a:b", "package.json"])
+
+    def test_contained_path_refuses_escape(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNotNone(contained_path(Path(tmp), ["sub", "package.json"]))
+            self.assertIsNone(contained_path(Path(tmp), ["..", "package.json"]))
+
+    def test_page_paths_with_drive_segments_are_dropped(self):
+        from supply_scan.serve import _manifest_path
+
+        self.assertIsNone(_manifest_path("C:../package.json"))
+        self.assertIsNone(_manifest_path("D:x/package.json"))
+
+    def test_clone_paths_with_unsafe_segments_raise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clone = Path(tmp) / "clone"
+            clone.mkdir()
+            with patch("supply_scan.acquire.select_scan_manifest_paths", return_value={"../package.json": "0" * 40}):
+                with self.assertRaises(AcquireError):
+                    materialize_scan_manifests(clone)
+            self.assertFalse((Path(tmp) / "package.json").exists())
+
+
+class NetworkPathTests(unittest.TestCase):
+    def test_page_refuses_unc_targets(self):
+        paths = [
+            r"\\attacker\share", "//attacker/share", r"/\attacker\share",
+            r"\/attacker/share", r"\\?\UNC\attacker\share", '"\\\\attacker\\share"',
+        ]
+        for value in paths:
+            with self.subTest(value=value):
+                with patch("supply_scan.serve.run_scan") as run:
+                    status, body = scan_response({"target": value})
+                self.assertEqual(status, 400)
+                self.assertIn("Network paths", body["error"])
+                run.assert_not_called()
+
+    def test_page_refuses_unc_in_a_batch(self):
+        with patch("supply_scan.serve.run_batch") as run:
+            status, _body = batch_scan_response({
+                "targets": [{"target": "https://github.com/a/b.git"}, {"target": r"\\attacker\share"}],
+            })
+        self.assertEqual(status, 400)
+        run.assert_not_called()
+
+    def test_local_folders_still_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("supply_scan.serve.run_scan", return_value={"ok": 1}) as run:
+                status, _body = scan_response({"target": tmp})
+        self.assertEqual(status, 200)
+        run.assert_called_once()
+
+
+class ExitCodeContractTests(unittest.TestCase):
+    def test_unreadable_batch_file_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "batch.json"
+            path.write_text("{", encoding="utf-8")
+            err = StringIO()
+            with redirect_stdout(StringIO()), redirect_stderr(err):
+                code = main(["--batch", str(path), "--no-banner", "--no-progress", "--no-cache"])
+        self.assertEqual(code, 2)
+        self.assertIn("Could not read batch file", err.getvalue())
+
+    def test_batch_with_too_many_targets_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "batch.json"
+            path.write_text(json.dumps({"targets": [{"target": tmp}] * 5}), encoding="utf-8")
+            err = StringIO()
+            with redirect_stdout(StringIO()), redirect_stderr(err):
+                code = main(["--batch", str(path), "--no-banner", "--no-progress", "--no-cache"])
+        self.assertEqual(code, 2)
+        self.assertIn("At most 4", err.getvalue())
+
+    def test_utf16_decisions_file_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / "app"
+            tree.mkdir()
+            (tree / "package.json").write_text(json.dumps({"dependencies": {"left-pad": "1.2.3"}}), encoding="utf-8")
+            decisions_path = Path(tmp) / "d.json"
+            decisions_path.write_text(json.dumps([]), encoding="utf-16")
+            out = Path(tmp) / "report.json"
+            err = StringIO()
+            with patch("supply_scan.run.query_osv"), redirect_stdout(StringIO()), redirect_stderr(err):
+                code = main([
+                    str(tree), "--json", str(out), "--no-banner", "--no-progress", "--no-cache",
+                    "--decisions", str(decisions_path),
+                ])
+        self.assertEqual(code, 2)
+        self.assertIn("not UTF-8", err.getvalue())
+
+    def test_unexpected_exception_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "report.json"
+            err = StringIO()
+            with patch("supply_scan.cli.collect", side_effect=RuntimeError("boom")), redirect_stdout(StringIO()), redirect_stderr(err):
+                code = main([tmp, "--json", str(out), "--no-banner", "--no-progress", "--no-cache"])
+        self.assertEqual(code, 2)
+        self.assertIn("RuntimeError: boom", err.getvalue())
+
+    def test_token_is_redacted_from_unexpected_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "report.json"
+            err = StringIO()
+            with patch(
+                "supply_scan.cli.collect",
+                side_effect=RuntimeError("bad https://x-access-token:tok123@github.com/a"),
+            ), redirect_stdout(StringIO()), redirect_stderr(err):
+                code = main([
+                    tmp, "--json", str(out), "--no-banner", "--no-progress", "--no-cache",
+                    "--git-token", "tok123",
+                ])
+        self.assertEqual(code, 2)
+        self.assertNotIn("tok123", err.getvalue())
+        self.assertIn("***", err.getvalue())
+
+    def test_connection_reset_becomes_match_error(self):
+        import http.client
+
+        pkg = Package("npm", "a", "1.0.0", True, False, "package.json")
+        with patch("urllib.request.urlopen", side_effect=ConnectionResetError("reset")):
+            with self.assertRaises(match.MatchError):
+                match._post_batch([pkg])
+        with patch("urllib.request.urlopen", side_effect=http.client.IncompleteRead(b"")):
+            with self.assertRaises(match.MatchError):
+                match._post_batch([pkg])
+
+
+class HashPinnedRequirementsTests(unittest.TestCase):
+    def test_requirements_with_hashes_and_continuations(self):
+        content = (
+            "#\n"
+            "# This file is autogenerated by pip-compile with Python 3.12\n"
+            "#\n"
+            "certifi==2024.2.2 \\\n"
+            "    --hash=sha256:0569859f95fc761b18b45ef421b1290a0f65f147e92a1e5eb3e635f9a5e4e66f \\\n"
+            "    --hash=sha256:dc383c07b76109f368f6106eee2b593b04a011ea4d55f652c6ca24a754d1cdd1\n"
+            "    # via requests\n"
+            'requests==2.31.0 ; python_version >= "3.8" \\\n'
+            "    --hash=sha256:58cd2187c01e70e6e26505bca751777aa9f2ee0b7f4300988b709f44e013003f\n"
+            "urllib3==2.0.7 --hash=sha256:aaaa\n"
+            "flask>=2\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            req = Path(tmp) / "requirements.txt"
+            req.write_text(content, encoding="utf-8")
+            self.assertIn("2024.2.2 \\\n", req.read_text(encoding="utf-8"))
+            found = {pkg.name: pkg for pkg in scan_tree(Path(tmp))}
+        self.assertEqual(len(found), 4)
+        self.assertEqual(found["certifi"].version, "2024.2.2")
+        self.assertIsNone(found["certifi"].unchecked_reason)
+        self.assertEqual(found["requests"].version, "2.31.0")
+        self.assertIsNone(found["requests"].unchecked_reason)
+        self.assertEqual(found["urllib3"].version, "2.0.7")
+        self.assertIsNone(found["urllib3"].unchecked_reason)
+        self.assertEqual(found["flask"].unchecked_reason, "version is a range, no lockfile")
+
+
+POETRY_2_LOCK = '''
+[[package]]
+name = "requests"
+version = "2.31.0"
+groups = ["main"]
+
+[[package]]
+name = "urllib3"
+version = "2.0.7"
+groups = ["main", "dev"]
+
+[[package]]
+name = "pytest"
+version = "8.0.0"
+groups = ["dev"]
+
+[[package]]
+name = "iniconfig"
+version = "2.0.0"
+groups = ["dev"]
+
+[[package]]
+name = "forked"
+version = "1.0.0"
+groups = ["main"]
+
+[package.source]
+type = "git"
+url = "https://github.com/example/forked.git"
+reference = "main"
+resolved_reference = "abc123"
+
+[[package]]
+name = "mylib"
+version = "0.1.0"
+groups = ["main"]
+
+[package.source]
+type = "directory"
+url = "../mylib"
+
+[[package]]
+name = "private-pkg"
+version = "3.0.0"
+groups = ["main"]
+
+[package.source]
+type = "legacy"
+url = "https://pypi.example.com/simple"
+reference = "private"
+'''
+
+POETRY_PYPROJECT = '''
+[tool.poetry.dependencies]
+python = "^3.11"
+requests = "^2.31"
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8"
+'''
+
+
+class PoetryLockTests(unittest.TestCase):
+    def setUp(self):
+        self.found = {p.name: p for p in parse_poetry_lock(POETRY_2_LOCK, POETRY_PYPROJECT, "poetry.lock")}
+
+    def test_shared_package_is_prod(self):
+        self.assertFalse(self.found["urllib3"].dev)
+        self.assertFalse(self.found["urllib3"].direct)
+
+    def test_dev_only_transitive_is_dev(self):
+        self.assertTrue(self.found["iniconfig"].dev)
+
+    def test_direct_groups_follow_pyproject(self):
+        self.assertTrue(self.found["requests"].direct)
+        self.assertFalse(self.found["requests"].dev)
+        self.assertTrue(self.found["pytest"].direct)
+        self.assertTrue(self.found["pytest"].dev)
+
+    def test_git_and_directory_sources_are_unchecked(self):
+        self.assertEqual(self.found["forked"].unchecked_reason, "git dependency, not a PyPI release")
+        self.assertEqual(self.found["mylib"].unchecked_reason, "unsupported package source")
+        self.assertIsNone(self.found["private-pkg"].unchecked_reason)
+
+    def test_poetry_1_category_still_works(self):
+        lock = '[[package]]\nname = "black"\nversion = "24.1.0"\ncategory = "dev"\n'
+        found = {p.name: p for p in parse_poetry_lock(lock, None, "poetry.lock")}
+        self.assertTrue(found["black"].dev)
+
+
+PNPM_V6_GIT = """lockfileVersion: '6.0'
+
+dependencies:
+  lodash:
+    specifier: ^4.17.21
+    version: 4.17.21
+  repo:
+    specifier: github:user/repo
+    version: github.com/user/repo/abc123
+
+packages:
+
+  /lodash@4.17.21:
+    resolution: {integrity: sha512-x}
+    dev: false
+
+  github.com/user/repo/abc123:
+    resolution: {tarball: https://codeload.github.com/user/repo/tar.gz/abc123}
+    name: repo
+    version: 1.0.0
+    dev: false
+"""
+
+PNPM_V9_SOURCES = """lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      lodash:
+        specifier: ^4.17.21
+        version: 4.17.21
+      repo:
+        specifier: github:user/repo
+        version: https://codeload.github.com/user/repo/tar.gz/abc123
+      local:
+        specifier: file:../local
+        version: file:../local
+
+packages:
+
+  lodash@4.17.21:
+    resolution: {integrity: sha512-x}
+
+  repo@https://codeload.github.com/user/repo/tar.gz/abc123:
+    resolution: {tarball: https://codeload.github.com/user/repo/tar.gz/abc123}
+    version: 1.0.0
+
+  local@file:../local:
+    resolution: {directory: ../local, type: directory}
+
+snapshots:
+
+  lodash@4.17.21: {}
+
+  repo@https://codeload.github.com/user/repo/tar.gz/abc123: {}
+
+  local@file:../local: {}
+"""
+
+PNPM_V6_GIT_PEER = """lockfileVersion: '6.0'
+
+dependencies:
+  foo:
+    specifier: ^1.0.0
+    version: 1.0.0(bar@https://codeload.github.com/u/bar/tar.gz/abc)
+
+packages:
+
+  /foo@1.0.0(bar@https://codeload.github.com/u/bar/tar.gz/abc):
+    resolution: {integrity: sha512-x}
+    dev: false
+"""
+
+
+class PnpmSourceTests(unittest.TestCase):
+    def test_v6_git_entry_does_not_hide_the_lockfile(self):
+        found = {p.name: p for p in parse_pnpm_lock(PNPM_V6_GIT, "pnpm-lock.yaml")}
+        self.assertEqual(set(found), {"lodash", "repo"})
+        self.assertEqual(found["lodash"].version, "4.17.21")
+        self.assertIsNone(found["lodash"].unchecked_reason)
+        self.assertEqual(found["repo"].unchecked_reason, "git source, not an npm release")
+        self.assertEqual(found["repo"].version, "1.0.0")
+        self.assertTrue(found["repo"].direct)
+
+    def test_v9_git_and_file_entries_are_unchecked_rows(self):
+        rows = parse_pnpm_lock(PNPM_V9_SOURCES, "pnpm-lock.yaml")
+        found = {p.name: p for p in rows}
+        self.assertIsNone(found["lodash"].unchecked_reason)
+        self.assertEqual(found["repo"].unchecked_reason, "git source, not an npm release")
+        self.assertEqual(found["repo"].version, "1.0.0")
+        self.assertTrue(found["repo"].direct)
+        self.assertEqual(found["local"].unchecked_reason, "file source, not an npm release")
+        self.assertFalse(any(p.version in ("https", "file") for p in rows))
+
+    def test_tarball_entry_is_unchecked(self):
+        text = PNPM_V9_SOURCES.replace("codeload.github.com/user/repo/tar.gz/abc123", "example.com/repo-1.0.0.tgz")
+        found = {p.name: p for p in parse_pnpm_lock(text, "pnpm-lock.yaml")}
+        self.assertEqual(found["repo"].unchecked_reason, "tarball source, not an npm release")
+
+    def test_peer_suffix_naming_a_git_source_stays_checked(self):
+        found = {p.name: p for p in parse_pnpm_lock(PNPM_V6_GIT_PEER, "pnpm-lock.yaml")}
+        self.assertEqual(found["foo"].version, "1.0.0")
+        self.assertIsNone(found["foo"].unchecked_reason)
+        self.assertTrue(found["foo"].direct)
+
+
+NPM_V3_SOURCES = {
+    "name": "root", "version": "0.0.0", "lockfileVersion": 3,
+    "packages": {
+        "": {"name": "root", "version": "0.0.0", "workspaces": ["packages/app"],
+             "dependencies": {"gitdep": "github:user/gitdep", "localdep": "file:../localdep", "lodash": "^4.17.21"}},
+        "packages/app": {"name": "app", "version": "1.0.0"},
+        "node_modules/app": {"resolved": "packages/app", "link": True},
+        "node_modules/gitdep": {"version": "1.0.0", "resolved": "git+ssh://git@github.com/user/gitdep.git#abc123"},
+        "node_modules/localdep": {"resolved": "../localdep", "link": True},
+        "../localdep": {"name": "localdep", "version": "2.0.0"},
+        "node_modules/lodash": {"version": "4.17.21", "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz"},
+    },
+}
+
+NPM_V1_SOURCES = {
+    "name": "root", "version": "0.0.0", "lockfileVersion": 1,
+    "dependencies": {
+        "foo": {"version": "npm:bar@1.0.0"},
+        "myvue": {"version": "npm:vue@3.4.0"},
+        "scoped": {"version": "npm:@scope/real@2.1.0"},
+        "gitdep": {"version": "git+https://github.com/user/gitdep.git#abc123"},
+        "tardep": {"version": "https://example.com/tardep-1.0.0.tgz"},
+        "lodash": {"version": "4.17.21", "dependencies": {"nested": {"version": "1.2.3"}}},
+    },
+}
+
+
+class NpmSourceTests(unittest.TestCase):
+    def test_workspace_and_local_entries_are_unchecked(self):
+        found = {p.name: p for p in parse_package_lock(json.dumps(NPM_V3_SOURCES), "package-lock.json")}
+        self.assertEqual(found["app"].unchecked_reason, "workspace source, not an npm release")
+        self.assertEqual(found["localdep"].unchecked_reason, "file source, not an npm release")
+
+    def test_git_entry_is_unchecked(self):
+        found = {p.name: p for p in parse_package_lock(json.dumps(NPM_V3_SOURCES), "package-lock.json")}
+        self.assertEqual(found["gitdep"].unchecked_reason, "git source, not an npm release")
+        self.assertIsNone(found["lodash"].unchecked_reason)
+
+    def test_v1_alias_is_queried_as_the_real_package(self):
+        found = {p.name: p for p in parse_package_lock(json.dumps(NPM_V1_SOURCES), "package-lock.json")}
+        self.assertEqual(found["bar"].version, "1.0.0")
+        self.assertEqual(found["bar"].alias, "foo")
+        self.assertIsNone(found["bar"].unchecked_reason)
+        self.assertEqual(found["vue"].version, "3.4.0")
+        self.assertEqual(found["vue"].alias, "myvue")
+        self.assertEqual(found["@scope/real"].version, "2.1.0")
+        self.assertEqual(found["@scope/real"].alias, "scoped")
+        self.assertNotIn("foo", found)
+        self.assertNotIn("myvue", found)
+
+    def test_v1_git_and_url_versions_are_unchecked(self):
+        found = {p.name: p for p in parse_package_lock(json.dumps(NPM_V1_SOURCES), "package-lock.json")}
+        self.assertEqual(found["gitdep"].unchecked_reason, "git source, not an npm release")
+        self.assertEqual(found["tardep"].unchecked_reason, "tarball source, not an npm release")
+
+
+class AnsiCiTests(unittest.TestCase):
+    def test_ci_env_disables_color(self):
+        class _FakeTty:
+            def isatty(self):
+                return True
+
+        with patch.dict(os.environ, {"CI": "true"}, clear=False):
+            os.environ.pop("NO_COLOR", None)
+            self.assertFalse(ansi.use_color(_FakeTty()))
 
 
 if __name__ == "__main__":
