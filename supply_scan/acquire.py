@@ -23,7 +23,9 @@ from supply_scan.git_pat_auth import (
     pat_auth_for_clone,
     redact_git_token,
 )
+from supply_scan.decisions import DECISIONS_FILE
 from supply_scan.inventory import _pom_parent_file, is_scan_manifest_relpath
+from supply_scan.safepath import contained_path, safe_parts
 
 # Recycled from git_wrapper.sanitize_git_url. The clone itself is a argv list,
 # so the shell never sees the string; the pattern rejects anything git would
@@ -313,11 +315,13 @@ def select_scan_manifest_paths(repo: Path) -> dict[str, str]:
     """Map repository-relative paths to blob shas for manifests scan_tree reads."""
     try:
         result = subprocess.run(
-            ["git", "ls-tree", "-r", "HEAD"],
+            ["git", "ls-tree", "-r", "-z", "HEAD"],
             cwd=str(repo),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=120,
         )
     except subprocess.TimeoutExpired as exc:
@@ -329,7 +333,7 @@ def select_scan_manifest_paths(repo: Path) -> dict[str, str]:
         raise AcquireError(detail)
 
     path_to_sha: dict[str, str] = {}
-    for line in result.stdout.splitlines():
+    for line in result.stdout.split("\0"):
         parsed = _parse_ls_tree_line(line)
         if parsed is None:
             continue
@@ -337,6 +341,8 @@ def select_scan_manifest_paths(repo: Path) -> dict[str, str]:
         path_to_sha[path] = sha
 
     selected = {path for path in path_to_sha if is_scan_manifest_relpath(path)}
+    if DECISIONS_FILE in path_to_sha:
+        selected.add(DECISIONS_FILE)
     _expand_pom_parents(selected, set(path_to_sha), repo)
     return {path: path_to_sha[path] for path in selected if path in path_to_sha}
 
@@ -352,6 +358,8 @@ def materialize_scan_manifests(repo: Path) -> None:
     total_bytes = 0
     sizes: dict[str, int] = {}
     for relpath, sha in paths.items():
+        if safe_parts(relpath) is None:
+            raise AcquireError(f"The repository has a file path this scan cannot use: {relpath}")
         size = _git_blob_size(repo, sha)
         if size is None:
             raise AcquireError(f"Could not read {relpath} from the clone.")
@@ -379,7 +387,9 @@ def materialize_scan_manifests(repo: Path) -> None:
             detail = result.stderr.decode("utf-8", errors="replace").strip()
             raise AcquireError(detail or f"Could not write {relpath}.")
 
-        dest = repo / Path(relpath.replace("\\", "/"))
+        dest = contained_path(repo, safe_parts(relpath) or [])
+        if dest is None:
+            raise AcquireError(f"The repository has a file path this scan cannot use: {relpath}")
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(result.stdout)
 

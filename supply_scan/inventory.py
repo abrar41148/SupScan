@@ -42,6 +42,8 @@ SCAN_MANIFEST_NAMES = frozenset({
     "gemfile.lock",
     "gemfile",
     "gradle.lockfile",
+    "build.gradle",
+    "build.gradle.kts",
     "libs.versions.toml",
     "pom.xml",
     "uv.lock",
@@ -353,6 +355,18 @@ def _npm_walk(packages: dict, seeds: list[str], blocked: set[str]) -> set[str]:
     return reached
 
 
+def _npm_entry_reason(key: str, meta: dict) -> str | None:
+    """Why a package-lock entry is not an npm registry release, or None."""
+    if _npm_project_entry(key):
+        if key.startswith(".."):
+            return _YARN_REASONS["file"]
+        return _YARN_REASONS["workspace"]
+    resolved = meta.get("resolved")
+    if isinstance(resolved, str):
+        return _reason_from_resolved(resolved)
+    return None
+
+
 def _npm_lock_v2(packages: dict, manifest: str) -> list[Package]:
     direct_prod: set[str] = set()
     direct_dev: set[str] = set()
@@ -401,7 +415,11 @@ def _npm_lock_v2(packages: dict, manifest: str) -> list[Package]:
         else:
             dev = False
         direct = name in direct_prod or name in direct_dev
-        package = Package("npm", name, str(version), direct, dev, manifest)
+        reason = _npm_entry_reason(key, meta)
+        if reason:
+            package = _unchecked("npm", name, str(version), dev, manifest, reason, direct=direct)
+        else:
+            package = Package("npm", name, str(version), direct, dev, manifest)
         _apply_trace(package, key, via, chains)
         found.append(package)
     return found
@@ -434,6 +452,21 @@ def _npm_graph(packages: dict) -> tuple[dict, dict]:
     return _trace_without_peers(edges, peer_edges, sorted(projects), labels, projects)
 
 
+def _npm_v1_package(name: str, version: str, direct: bool, dev: bool, manifest: str) -> Package:
+    """A lockfile v1 entry. Its version may be an alias (npm:real@1.0.0) or a git/file/URL spec."""
+    if version.startswith("npm:"):
+        real, rest = _split_descriptor(version[4:])
+        if real and rest:
+            return Package("npm", real, rest, direct, dev, manifest, alias=name)
+        version = version[4:]
+    reason = _reason_from_resolved(version)
+    if reason is None and "://" in version:
+        reason = "tarball source, not an npm release"
+    if reason:
+        return _unchecked("npm", name, version, dev, manifest, reason, direct=direct)
+    return Package("npm", name, version, direct, dev, manifest)
+
+
 def _npm_lock_v1(data: dict, manifest: str) -> list[Package]:
     found: list[Package] = []
 
@@ -443,7 +476,7 @@ def _npm_lock_v1(data: dict, manifest: str) -> list[Package]:
                 continue
             version = meta.get("version")
             if version:
-                found.append(Package("npm", name, str(version), top, bool(meta.get("dev")), manifest))
+                found.append(_npm_v1_package(name, str(version), top, bool(meta.get("dev")), manifest))
             walk(meta.get("dependencies") or {}, False)
 
     walk(data.get("dependencies") or {}, True)
@@ -1130,6 +1163,43 @@ def _pnpm_reach(edges: dict[str, list[str]], roots: set[str]) -> set[str]:
     return reached
 
 
+_PNPM_GIT_HOSTS = ("github.com/", "gitlab.com/", "bitbucket.org/")
+
+
+def _pnpm_raw_key(stripped: str) -> str:
+    """A `packages:` or `snapshots:` key without quotes, a leading slash, or an inline value."""
+    if stripped.endswith(":"):
+        text = stripped[:-1]
+    elif ": " in stripped:
+        text = stripped.rsplit(": ", 1)[0]
+    else:
+        text = stripped
+    return text.strip().strip("'\"").lstrip("/")
+
+
+def _pnpm_split_key(raw: str) -> tuple[str, str] | None:
+    """`name@rest` split after the (possibly scoped) name, or None when there is no such @."""
+    at = raw.find("@", 1) if raw.startswith("@") else raw.find("@")
+    if at <= 0:
+        return None
+    return raw[:at], raw[at + 1:]
+
+
+def _pnpm_source_reason(raw: str) -> str | None:
+    """Why a lock key is not an npm registry release, or None for a plain name@version key."""
+    split = _pnpm_split_key(raw)
+    # Drop a peer suffix like `(bar@https://…)`: it names the peer's source, not this package's.
+    source = (split[1] if split else raw).split("(", 1)[0]
+    reason = _reason_from_resolved(source)
+    if reason:
+        return reason
+    if source.startswith(_PNPM_GIT_HOSTS):
+        return _YARN_REASONS["git"]
+    if source.startswith(("http://", "https://")):
+        return "tarball source, not an npm release"
+    return None
+
+
 def parse_pnpm_lock(text: str, manifest: str) -> list[Package]:
     section = None
     mode: str | None = None
@@ -1194,9 +1264,26 @@ def parse_pnpm_lock(text: str, manifest: str) -> list[Package]:
         if section in ("packages", "snapshots"):
             # v6 lists each package's dependencies under `packages:`; v9 moved them to `snapshots:`.
             if indent == 2:
-                match = _PNPM_KEY.match(line)
                 edge_on = False
                 peer_on = False
+                raw = _pnpm_raw_key(stripped)
+                reason = _pnpm_source_reason(raw)
+                if reason:
+                    split = _pnpm_split_key(raw)
+                    edge_node = raw if split else None
+                    if section == "snapshots":
+                        continue
+                    if current:
+                        blocks.append(current)
+                    current = {
+                        "name": split[0] if split else None,
+                        "version": None,
+                        "dev": False,
+                        "reason": reason,
+                        "raw": raw,
+                    }
+                    continue
+                match = _PNPM_KEY.match(line)
                 if not match:
                     edge_node = None
                     if section == "snapshots":
@@ -1217,6 +1304,13 @@ def parse_pnpm_lock(text: str, manifest: str) -> list[Package]:
                     "dev": False,
                 }
                 continue
+            if section == "packages" and current and current.get("reason") and indent == 4:
+                field, _, value = stripped.partition(":")
+                value = value.strip().strip("'\"")
+                if field == "name" and value:
+                    current["name"] = value
+                elif field == "version" and value:
+                    current["version"] = value
             if indent == 4:
                 edge_on = stripped in _PNPM_EDGE_FIELDS
                 peer_on = stripped == "peerDependencies:"
@@ -1284,8 +1378,13 @@ def parse_pnpm_lock(text: str, manifest: str) -> list[Package]:
 
     found: list[Package] = []
     for block in blocks:
-        name = block["name"]
-        key = f"{name}@{block['version']}"
+        reason = block.get("reason")
+        name = block["name"] or block.get("raw")
+        if reason:
+            # v9 keys are already name@source; v6 git keys get the name the importer uses
+            key = block["raw"] if _pnpm_split_key(block["raw"]) else f"{name}@{block['raw']}"
+        else:
+            key = f"{name}@{block['version']}"
         loose = name not in versioned
         if key in root_prod or (loose and name in prod):
             direct = True
@@ -1301,7 +1400,10 @@ def parse_pnpm_lock(text: str, manifest: str) -> list[Package]:
             is_dev = True
         else:
             is_dev = bool(block["dev"])
-        package = Package("npm", name, block["version"], direct, is_dev, manifest)
+        if reason:
+            package = _unchecked("npm", name, block["version"], is_dev, manifest, reason, direct=direct)
+        else:
+            package = Package("npm", name, block["version"], direct, is_dev, manifest)
         if have_graph:
             _apply_trace(package, key, via, chains)
         found.append(package)
@@ -1616,13 +1718,32 @@ def parse_poetry_lock(text: str, pyproject_text: str | None, manifest: str) -> l
         norm = pypi_name(str(name))
         groups = [str(g).lower() for g in (pkg.get("groups") or [])]
         category = str(pkg.get("category") or "").lower()
-        is_dev = category == "dev" or any(g in {"dev", "test", "tests"} for g in groups)
+        dev_groups = {"dev", "test", "tests"}
+        if groups:
+            # Poetry 2 lists every group that uses the package; any non-dev group makes it prod.
+            is_dev = all(g in dev_groups for g in groups)
+        else:
+            is_dev = category == "dev"
         if norm in prod:
             direct, is_dev = True, False
         elif norm in dev:
             direct, is_dev = True, True
         else:
             direct = False
+        source = pkg.get("source") if isinstance(pkg.get("source"), dict) else {}
+        kind = str(source.get("type") or "").lower()
+        if kind == "git":
+            found.append(_unchecked(
+                "PyPI", norm, str(version), is_dev, manifest,
+                "git dependency, not a PyPI release", direct=direct,
+            ))
+            continue
+        if kind in {"directory", "file", "url"}:
+            found.append(_unchecked(
+                "PyPI", norm, str(version), is_dev, manifest,
+                "unsupported package source", direct=direct,
+            ))
+            continue
         found.append(Package("PyPI", norm, str(version), direct, is_dev, manifest))
     return found
 
@@ -1667,12 +1788,32 @@ def parse_pyproject(text: str, manifest: str) -> list[Package]:
     return found
 
 
+_REQ_OPTION = re.compile(r"\s+--?[A-Za-z]")
+
+
+def _requirement_lines(text: str) -> list[str]:
+    """Logical lines: comments dropped, `\\` continuations joined (pip-compile --generate-hashes)."""
+    logical: list[str] = []
+    buffer = ""
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        if line.endswith("\\"):
+            buffer += line[:-1] + " "
+            continue
+        logical.append(buffer + line)
+        buffer = ""
+    if buffer:
+        logical.append(buffer)
+    return logical
+
+
 def parse_requirements(text: str, manifest: str, dev: bool = False) -> list[Package]:
     found: list[Package] = []
-    for raw in text.splitlines():
-        line = raw.split("#", 1)[0].strip()
+    for raw in _requirement_lines(text):
+        line = raw.strip()
         if not line or line.startswith("-"):
             continue
+        line = _REQ_OPTION.split(line, maxsplit=1)[0]
         line = line.split(";", 1)[0].strip()
         match = _REQ_PIN.match(line)
         if match and "*" not in match.group(2):

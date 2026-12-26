@@ -45,7 +45,7 @@ def strip(text: str) -> str:
 def use_color(stream=None) -> bool:
     stream = sys.stdout if stream is None else stream
     isatty = getattr(stream, "isatty", None)
-    if not (isatty and isatty()) or "NO_COLOR" in os.environ:
+    if not (isatty and isatty()) or "NO_COLOR" in os.environ or os.environ.get("CI"):
         return False
     if os.name == "nt":
         os.system("")  # makes the Windows console understand colour codes

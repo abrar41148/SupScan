@@ -2,6 +2,9 @@ __pycache__/
 *.pyc
 .venv/
 node_modules/
+build/
+dist/
+*.egg-info/
 supply-scan-report.json
 supply-scan-report.html
 supply-scan-report.md
@@ -17,3 +20,5 @@ others/
 supply-scan-report-*.json
 supply-scan-report-*.md
 .cc/
+DIRECTION.md
+DIRECTION_GEMINI.md

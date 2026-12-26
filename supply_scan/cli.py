@@ -14,10 +14,15 @@ from supply_scan.match import MatchError
 from supply_scan.ansi import colorize, use_color, verdict
 from supply_scan.banner import show as show_banner
 from supply_scan.decisions import DecisionsError
+from supply_scan.git_pat_auth import redact_git_token
 from supply_scan.markdown import render_markdown
 from supply_scan.progress import Progress
 from supply_scan.report import FAIL_LEVELS, exit_code, render_html, render_json, render_text
 from supply_scan.run import MAX_BATCH_TARGETS, TargetSpec, collect, run_batch
+
+
+class BatchFileError(ValueError):
+    pass
 
 
 def _emit(text: str) -> None:
@@ -48,21 +53,21 @@ def _load_batch(path: Path) -> tuple[bool, list[TargetSpec]]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"Could not read batch file: {exc}") from exc
+        raise BatchFileError(f"Could not read batch file: {exc}") from exc
     if not isinstance(payload, dict):
-        raise SystemExit("Batch file must be a JSON object")
+        raise BatchFileError("Batch file must be a JSON object")
     strict = bool(payload.get("strict"))
     file_token = payload.get("git_token")
     file_token = file_token.strip() if isinstance(file_token, str) and file_token.strip() else None
     raw_targets = payload.get("targets")
     if not isinstance(raw_targets, list) or not raw_targets:
-        raise SystemExit("Batch file needs a non-empty targets list")
+        raise BatchFileError("Batch file needs a non-empty targets list")
     if len(raw_targets) > MAX_BATCH_TARGETS:
-        raise SystemExit(f"At most {MAX_BATCH_TARGETS} targets are allowed")
+        raise BatchFileError(f"At most {MAX_BATCH_TARGETS} targets are allowed")
     specs: list[TargetSpec] = []
     for item in raw_targets:
         if not isinstance(item, dict) or not item.get("target"):
-            raise SystemExit("Each target entry needs a target string")
+            raise BatchFileError("Each target entry needs a target string")
         branch = item.get("branch")
         row_token = item.get("git_token")
         row_token = row_token.strip() if isinstance(row_token, str) and row_token.strip() else None
@@ -166,7 +171,7 @@ def _run_multi(args, specs: list[TargetSpec]) -> int:
     return status
 
 
-def main(argv: list[str] | None = None) -> int:
+def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="supply-scan",
         description="Report known-vulnerable dependency versions and the release that fixes them.",
@@ -246,7 +251,11 @@ def main(argv: list[str] | None = None) -> int:
     batch_strict = False
     specs: list[TargetSpec] = []
     if args.batch:
-        batch_strict, specs = _load_batch(Path(args.batch))
+        try:
+            batch_strict, specs = _load_batch(Path(args.batch))
+        except BatchFileError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         if args.targets:
             print("Ignoring positional targets when --batch is set", file=sys.stderr)
     elif args.targets:
@@ -268,3 +277,26 @@ def main(argv: list[str] | None = None) -> int:
     if len(specs) == 1:
         return _run_single(args, specs)
     return _run_multi(args, specs)
+
+
+def _known_tokens(argv: list[str] | None) -> list[str]:
+    tokens = [os.environ.get("GITHUB_TOKEN") or "", os.environ.get("GH_TOKEN") or ""]
+    args = list(sys.argv[1:] if argv is None else argv)
+    for index, value in enumerate(args):
+        if value == "--git-token" and index + 1 < len(args):
+            tokens.append(args[index + 1])
+        elif value.startswith("--git-token="):
+            tokens.append(value.split("=", 1)[1])
+    return [token for token in tokens if token.strip()]
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Exit codes: 0 pass, 1 a finding breaks the rule, 2 the scan could not complete."""
+    try:
+        return _main(argv)
+    except Exception as exc:  # anything unexpected is "could not complete", never "vulnerable"
+        message = f"supply-scan: {type(exc).__name__}: {exc}"
+        for token in _known_tokens(argv):
+            message = redact_git_token(message, token)
+        print(message, file=sys.stderr)
+        return 2
