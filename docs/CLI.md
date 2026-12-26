@@ -266,7 +266,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install supply-scan
-        run: pip install git+https://github.com/abrar41148/supply-scan.git@v0.1.0
+        run: pip install git+https://github.com/abrar41148/SupScan.git@v0.1.0
       - name: Scan dependencies
         run: supply-scan . --fail-on high --markdown supply-scan-report.md
       - name: Keep the reports
